@@ -290,12 +290,20 @@ async function handleRequest(request, env, ctx) {
       let qrImage;
       const includeQr = url.searchParams.get("includeQr") !== "false";
       if (canManageGateway && includeQr && response.ok && data?.qrReady === true && waGatewayToken) {
-        const qrResponse = await fetch(`${waGatewayUrl}/qr`, {
-          headers: { Authorization: `Bearer ${waGatewayToken}` },
-          signal: AbortSignal.timeout(10_000),
-        });
-        const qrPayload = await safeJson(qrResponse);
-        if (qrResponse.ok && typeof qrPayload?.qrImage === "string") qrImage = qrPayload.qrImage;
+        // A freshly generated QR can briefly report ready before the gateway
+        // has finished encoding it. Retry this transient window without
+        // resetting the live WhatsApp session.
+        for (let attempt = 0; attempt < 3 && !qrImage; attempt += 1) {
+          if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 350));
+          const qrResponse = await fetch(`${waGatewayUrl}/qr`, {
+            headers: { Authorization: `Bearer ${waGatewayToken}` },
+            signal: AbortSignal.timeout(10_000),
+          });
+          const qrPayload = await safeJson(qrResponse);
+          if (qrResponse.ok && typeof qrPayload?.qrImage === "string" && qrPayload.qrImage.startsWith("data:image/")) {
+            qrImage = qrPayload.qrImage;
+          }
+        }
       }
       return jsonResponse(request, env, {
         success: true,

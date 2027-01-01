@@ -713,9 +713,17 @@ export function SettingsModal({ open, trainer, onClose, initialTab = "profile" }
                       {gatewayQrImage ? (
                         <img src={gatewayQrImage} alt="Private WhatsApp pairing QR code" className="h-full w-full object-contain p-3" referrerPolicy="no-referrer" />
                       ) : (
-                        <p role="status" className="max-w-[220px] px-4 text-center text-sm font-semibold text-text-secondary">
-                          {gatewayStatus === "connected" ? "WhatsApp is linked to this gym." : "Waiting for the private pairing code…"}
-                        </p>
+                        <div className="grid max-w-[230px] justify-items-center gap-2 px-4">
+                          <p role="status" className="text-center text-sm font-semibold text-text-secondary">
+                            {gatewayStatus === "connected" ? "WhatsApp is linked to this gym." : "Waiting for the private pairing code…"}
+                          </p>
+                          {gatewayStatus !== "connected" && gatewayStatus !== "unavailable" && gatewayStatus !== "unconfigured" && (
+                            <button type="button" onClick={() => void fetchGatewayStatus()} disabled={loadingGateway}
+                              className="rounded-lg border border-border-default bg-white px-3 py-2 text-xs font-bold text-brand-primary disabled:opacity-60">
+                              {loadingGateway ? "Checking…" : "Check for QR code"}
+                            </button>
+                          )}
+                        </div>
                       )}
                       {/* Hoverable Maximize Button */}
                       {gatewayQrImage ? <button

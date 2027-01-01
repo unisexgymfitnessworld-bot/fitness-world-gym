@@ -74,3 +74,31 @@ test("an unlinked trainer cannot retrieve the gym pairing QR or reset its sessio
   assert.equal((await worker.fetch(new Request("https://worker.test/api/whatsapp-gateway/reset", { ...options, method: "POST" }), env)).status, 403);
   assert.equal(protectedGatewayCalls, 0);
 });
+
+
+test("gateway QR readiness retries a short QR encoding race without disconnecting the session", async (t) => {
+  const previous = globalThis.fetch;
+  t.after(() => { globalThis.fetch = previous; });
+  let qrCalls = 0;
+  globalThis.fetch = async (input) => {
+    const url = new URL(typeof input === "string" ? input : input.url);
+    if (url.pathname === "/rest/v1/gym_smsgate_settings") return Response.json([]);
+    if (url.pathname === "/rest/v1/payment_receipt_channel_deliveries") return Response.json([{ owner_user_id: owner }]);
+    switch (url.pathname) {
+      case "/auth/v1/user": return Response.json({ id: owner, email: "owner@gym.test", app_metadata: { role: "developer" } });
+      case "/rest/v1/trainer_workspace_members": return Response.json([]);
+      case "/rest/v1/whatsapp_sessions": return Response.json([{ value: { whatsapp_gateway_url: "https://gym-whatsapp.test", whatsapp_gateway_token: "private-token" } }]);
+      case "/status": return Response.json({ status: "qr_ready", qrReady: true });
+      case "/qr":
+        qrCalls += 1;
+        return qrCalls < 3 ? Response.json({ success: false, error: "QR code is not ready" }, { status: 409 }) : Response.json({ success: true, qrImage: "data:image/png;base64,private" });
+      default: throw new Error(`Unexpected request ${url.pathname}`);
+    }
+  };
+  const response = await worker.fetch(new Request("https://worker.test/api/whatsapp-gateway/status?includeQr=true", { headers: { Authorization: "Bearer valid" } }), env);
+  const { data } = await response.json();
+  assert.equal(response.status, 200);
+  assert.equal(data.status, "qr_ready");
+  assert.equal(data.qrImage, "data:image/png;base64,private");
+  assert.equal(qrCalls, 3);
+});
