@@ -1,4 +1,4 @@
-import { FileSpreadsheet, LogOut, Settings, Search, X, RefreshCw, Plus } from "lucide-react";
+import { FileSpreadsheet, LogOut, Settings, Search, X, RefreshCw, Plus, Menu } from "lucide-react";
 import { motion } from "motion/react";
 import { useMemo, useState, useEffect, useRef } from "react";
 import { FwMark } from "./FwMark";
@@ -9,6 +9,7 @@ import type { Trainer, Member } from "../../types";
 
 interface TopBarProps {
   hideSettingsButton?: boolean;
+  onOpenMenu?: () => void;
   trainer: Trainer;
   onLogout: () => void;
   onSettings?: () => void;
@@ -18,7 +19,7 @@ interface TopBarProps {
   onSelectMember?: (memberId: string) => void;
 }
 
-export function TopBar({ trainer, onLogout, onSettings, onReports, onAddMember, members = [], onSelectMember, hideSettingsButton = false }: TopBarProps) {
+export function TopBar({ trainer, onLogout, onSettings, onReports, onAddMember, members = [], onSelectMember, hideSettingsButton = false, onOpenMenu }: TopBarProps) {
   const [searchQuery, setSearchQuery] = useState("");
   const [isOpen, setIsOpen] = useState(false);
   const [isMobileSearchOpen, setIsMobileSearchOpen] = useState(false);
@@ -127,6 +128,7 @@ export function TopBar({ trainer, onLogout, onSettings, onReports, onAddMember, 
       transition={{ type: "spring", stiffness: 260, damping: 28, delay: 0.1 }}
     >
       <div className="mx-auto flex min-h-16 max-w-[1500px] items-center justify-between gap-2 px-3 py-2 sm:gap-4 sm:px-4 sm:py-3 lg:min-h-20 lg:px-8 lg:py-4">
+        {onOpenMenu && <button type="button" className="gym-menu-trigger" aria-label="Open gym menu" aria-haspopup="dialog" onClick={onOpenMenu}><Menu size={22} /></button>}
         <div className="gym-topbar-brand shrink-0 sm:hidden">
           <FwMark compact />
         </div>

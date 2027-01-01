@@ -1,7 +1,6 @@
 import { useState } from "react";
 import { ArrowRight, CalendarCheck2, CheckCircle2, CreditCard, Download, Eye, EyeOff, Loader2, Share2, ShieldCheck, Smartphone, UsersRound } from "lucide-react";
 import { motion } from "motion/react";
-import { FwMark } from "../components/layout/FwMark";
 import { friendlyAuthError } from "../lib/authMessages";
 import { useAuth } from "../hooks/useAuth";
 import { usePwaInstall } from "../hooks/usePwaInstall";
@@ -100,41 +99,37 @@ export function Login() {
   }
 
   return (
-    <main id="main-content" tabIndex={-1} className="studio-shell relative min-h-screen overflow-hidden px-4 py-4 sm:px-6 lg:px-8 lg:py-6">
-      <section className="relative mx-auto grid min-h-[calc(100vh-32px)] w-full max-w-[1120px] content-center lg:min-h-[calc(100vh-48px)]">
+    <main id="main-content" tabIndex={-1} className="login-shell studio-shell relative min-h-screen overflow-hidden px-3 py-3 sm:px-6 lg:px-8 lg:py-6">
+      <section className="login-section relative mx-auto grid w-full max-w-[1040px] content-center">
         <motion.div
-          className="studio-card grid overflow-hidden rounded-[var(--radius-panel)] lg:grid-cols-[minmax(0,1fr)_420px]"
+          className="login-card studio-card grid overflow-hidden rounded-[var(--radius-panel)] lg:grid-cols-[minmax(0,1fr)_400px]"
           initial={{ opacity: 0, scale: 0.96, y: 20 }}
           animate={{ opacity: 1, scale: 1, y: 0 }}
           transition={{ duration: 0.22, ease: "easeOut" }}
         >
           {/* Branded welcome panel */}
-          <div className="login-welcome order-2 relative overflow-hidden p-6 lg:order-1 lg:min-h-[620px] lg:p-9">
-            <div className="relative z-10 flex items-center justify-between gap-3">
-              <FwMark tone="light" />
-              <span className="rounded-full border border-black/10 bg-white/75 px-3 py-1 text-xs font-bold text-text-secondary">Unisex Gym</span>
+          <div className="login-welcome order-1 relative overflow-hidden lg:order-1">
+            <div className="login-brand-sign">
+              <img src="/brand/fitness-world-banner.jpeg" alt="Fitness World gym exterior" decoding="async" />
             </div>
-            <div className="login-promo-layout relative z-10" aria-label="Fitness World member, payment, and visit tools">
-              <div className="login-brand-sign">
-                <img src="/brand/fitness-world-banner.jpeg" alt="Fitness World gym exterior banner" decoding="async" />
+            <div className="login-welcome-content">
+              <div className="login-welcome-copy">
+                <p className="text-xs font-bold uppercase tracking-[.16em] text-brand-primary">Trainer workspace</p>
+                <h1 className="mt-1 text-3xl font-black leading-tight text-text-primary lg:text-5xl">Welcome to Fitness World.</h1>
+                <p className="mt-2 text-sm font-medium leading-6 text-text-secondary">Manage members, payments and visits in one place.</p>
               </div>
-              <div className="login-promo-facts">
-                <div><UsersRound size={15} /><span>Members</span></div>
-                <div><CreditCard size={15} /><span>Payments</span></div>
-                <div><CalendarCheck2 size={15} /><span>Visits</span></div>
+              <img className="login-trainer-art" src="/brand/trainer-real.png" alt="" decoding="async" />
+              <div className="login-promo-facts" aria-label="Workspace tools">
+                <div><UsersRound size={16} /><span>Members</span></div>
+                <div><CreditCard size={16} /><span>Payments</span></div>
+                <div><CalendarCheck2 size={16} /><span>Visits</span></div>
               </div>
             </div>
-            <div className="login-welcome-copy relative z-10 mt-6 max-w-[460px]">
-              <p className="text-xs font-bold uppercase tracking-[.18em] text-brand-primary">Trainer workspace</p>
-              <h1 className="mt-2 text-4xl font-black leading-[1.05] text-text-primary lg:text-5xl">Welcome to Fitness World.</h1>
-              <p className="mt-2 max-w-[390px] text-sm font-medium leading-6 text-text-secondary">Your members, renewals and gym performance in one place.</p>
-            </div>
-            <img className="login-trainer-art" src="/brand/trainer-real.png" alt="Fitness World trainer holding a dumbbell" decoding="async" />
           </div>
 
           {/* Right Form Panel */}
           <motion.form
-            className="order-1 grid content-center gap-5 bg-brand-white p-5 sm:p-6 lg:order-2 lg:gap-6 lg:p-10"
+            className="login-form order-2 grid content-center gap-3 bg-brand-white p-5 sm:p-6 lg:gap-5 lg:p-10"
             onSubmit={submit}
             initial={{ opacity: 0, x: 40 }}
             animate={{ opacity: 1, x: 0 }}

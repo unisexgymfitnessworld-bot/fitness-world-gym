@@ -52,7 +52,7 @@ test("login and trainer member form meet automated accessibility checks", async 
 
   await page.keyboard.press("Escape");
   await expect(settingsDialog).toBeHidden();
-  if (await page.getByText("Gym menu", { exact: true }).isVisible()) await page.getByText("Gym menu", { exact: true }).click();
+  if (await page.getByRole("button", { name: "Open gym menu" }).isVisible()) await page.getByRole("button", { name: "Open gym menu" }).click();
   await page.locator('a[href="#gym-members"]:visible').first().click();
   await page.getByRole("button", { name: "View full profile for Arun Prakash" }).click();
   await expect(page.getByRole("heading", { name: "Arun Prakash" })).toBeVisible();
@@ -113,8 +113,8 @@ test("login welcome layout keeps the gym banner above the message and avoids ima
     const trainerBox = await trainer.boundingBox();
     if (!bannerBox || !copyBox || !featuresBox || !trainerBox) throw new Error(`Login content was not laid out at ${width}px.`);
     expect(bannerBox.y + bannerBox.height).toBeLessThan(copyBox.y);
-    expect(featuresBox.y + featuresBox.height).toBeLessThan(copyBox.y);
-    expect(trainerBox.y).toBeGreaterThanOrEqual(copyBox.y + copyBox.height - 12);
+    expect(featuresBox.y).toBeGreaterThanOrEqual(copyBox.y + copyBox.height);
+    expect(trainerBox.x).toBeGreaterThanOrEqual(copyBox.x + copyBox.width - 4);
     await expect(banner.locator("img")).toHaveCSS("object-fit", "contain");
     const featureWidths = await features.locator(":scope > div").evaluateAll((items) => items.map((item) => item.scrollWidth <= item.clientWidth));
     expect(featureWidths, `Feature chips should fit at ${width}px.`).toEqual([true, true, true]);

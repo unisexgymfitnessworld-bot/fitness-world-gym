@@ -892,3 +892,93 @@ button, a {
 @media(max-width: 639px) {
   .settings-body .settings-save-action { width: 100%; }
 }
+
+/* Compact, responsive sign-in */
+.login-shell { display:flex; align-items:center; }
+.login-section { margin-inline:auto; }
+.login-welcome { min-height:0; padding:0; background:linear-gradient(145deg,#fff8fa,#f9e8ef); }
+.login-welcome::before { display:none; }
+.login-brand-sign { display:block; width:100%; min-height:0; padding:0; border:0; border-radius:0; background:none; box-shadow:none; }
+.login-brand-sign img { display:block; width:100%; height:auto; max-height:none; object-fit:contain; }
+.login-welcome-content { position:relative; padding:24px; overflow:hidden; }
+.login-welcome-copy { position:relative; z-index:2; margin:0 !important; max-width:65%; }
+.login-trainer-art { position:absolute; right:8px; bottom:0; width:34%; height:auto; max-height:85%; margin:0; object-fit:contain; object-position:bottom right; }
+.login-promo-facts { display:flex; flex-wrap:wrap; gap:6px; margin-top:16px; }
+.login-promo-facts > div { border:0; background:#fff9; padding:6px 9px; font-size:11px; }
+.login-promo-facts > div:nth-child(1) svg { color:#2563a6; }
+.login-promo-facts > div:nth-child(2) svg { color:#15803d; }
+.login-promo-facts > div:nth-child(3) svg { color:#a16207; }
+.login-form { min-width:0; }
+@media (min-width:1024px) {
+  .login-welcome { justify-content:center; }
+  .login-welcome-content { padding:32px; min-height:260px; }
+  .login-trainer-art { max-height:95%; }
+}
+@media (max-width:1023px) {
+  .login-shell { align-items:flex-start; }
+  .login-section { max-width:600px; }
+  .login-welcome-content { padding:14px 16px 12px; min-height:0; }
+  .login-welcome-copy { max-width:72%; }
+  .login-welcome-copy h1 { font-size:clamp(21px,5vw,30px); line-height:1.12; }
+  .login-welcome-copy p:last-child { margin-top:4px; line-height:1.35; font-size:13px; }
+  .login-trainer-art { width:25%; max-height:100%; right:8px; }
+  .login-promo-facts { margin-top:9px; gap:4px; }
+  .login-promo-facts > div { min-height:0; padding:3px 6px; font-size:10px; gap:4px; }
+  .login-promo-facts svg { width:13px; height:13px; }
+  .login-form { gap:12px; padding:16px; }
+  .login-form > div:first-child { display:flex; align-items:center; gap:12px; }
+  .login-form > div:first-child > div:first-child { width:44px; height:44px; flex:none; }
+  .login-form > div:first-child h2 { font-size:24px; }
+  .login-form > div:first-child p { margin-top:2px; font-size:13px; }
+}
+
+/* The same navigation becomes a side drawer below desktop width. */
+.gym-menu-trigger { display:none; flex:none; align-items:center; justify-content:center; width:42px; height:42px; border:1px solid var(--border-default); border-radius:11px; color:#344256; background:#fff; }
+.gym-menu-drawer { position:fixed; inset:0 auto 0 0; margin:0; padding:0; width:min(320px,88vw); height:100dvh; max-height:100dvh; max-width:none; border:0; background:#fff; color:var(--text-primary); box-shadow:12px 0 40px #171a2230; }
+.gym-menu-drawer[open] { animation:drawer-enter .18s ease-out; }
+.gym-menu-drawer::backdrop { background:#17203366; }
+@keyframes drawer-enter { from { transform:translateX(-100%); } to { transform:translateX(0); } }
+.gym-drawer-inner { min-height:100%; padding:18px 14px max(18px,env(safe-area-inset-bottom)); }
+.gym-drawer-heading { display:flex; align-items:center; justify-content:space-between; border-bottom:1px solid var(--border-default); margin-bottom:14px; }
+.gym-drawer-heading .gym-sidebar-brand { padding:3px 0 14px; }
+.gym-drawer-close { display:grid; place-items:center; width:42px; height:42px; border:0; border-radius:10px; background:#f4f5f7; }
+.gym-drawer-nav { display:grid; gap:4px; }
+.gym-drawer-nav a,.gym-drawer-nav button { display:flex; align-items:center; gap:12px; min-height:46px; padding:0 12px; border:0; border-radius:10px; background:transparent; color:var(--text-secondary); font-size:14px; font-weight:700; text-decoration:none; text-align:left; }
+.gym-drawer-nav a[aria-current=page] { background:var(--brand-primary-light); color:var(--brand-primary); }
+.gym-drawer-nav p { padding:16px 12px 3px; color:var(--text-muted); font-size:11px; font-weight:800; text-transform:uppercase; letter-spacing:.12em; }
+.wa-indicator { display:inline-flex; align-items:center; gap:4px; margin-left:auto; font-size:10px; font-weight:700; white-space:nowrap; color:#64748b; }
+.wa-indicator > span { width:7px; height:7px; border-radius:50%; background:currentColor; }
+.wa-connected { color:#15803d; }
+.wa-disconnected,.wa-paused { color:#a16207; }
+@media (max-width:1199px) {
+  .gym-menu-trigger { display:inline-flex; }
+  .gym-app-shell header[aria-label="Trainer navigation"] .gym-topbar-brand { display:none; }
+}
+@media (max-width:420px) {
+  .gym-app-shell header[aria-label="Trainer navigation"] > div { gap:4px; padding-inline:8px; }
+  .gym-app-shell header[aria-label="Trainer navigation"] > div > div:last-child { gap:3px; }
+}
+@media (prefers-reduced-motion:reduce) { .gym-menu-drawer[open] { animation:none; } }
+@media (min-width:1024px) {
+  .login-welcome { justify-content:flex-start; }
+  .login-welcome-content { flex:1; }
+}
+.gym-sidebar-nav a:not(.gym-sidebar-active):nth-child(1) svg { color:#2563a6; }
+.gym-sidebar-nav a:not(.gym-sidebar-active):nth-child(2) svg { color:#087e75; }
+.gym-sidebar-nav a:not(.gym-sidebar-active):nth-child(3) svg { color:#a16207; }
+.gym-sidebar-nav a:not(.gym-sidebar-active):nth-child(4) svg { color:#15803d; }
+.gym-sidebar-nav a:not(.gym-sidebar-active):nth-child(5) svg { color:#526a89; }
+.gym-drawer-nav a:nth-child(1) svg { color:#2563a6; }
+.gym-drawer-nav a:nth-child(2) svg { color:#087e75; }
+.gym-drawer-nav a:nth-child(3) svg { color:#a16207; }
+.gym-drawer-nav a:nth-child(4) svg { color:#15803d; }
+.gym-drawer-nav a:nth-child(5) svg { color:#526a89; }
+@media (min-width:1024px) {
+  .login-trainer-art { width:47%; max-height:65%; right:10px; }
+  .login-welcome-copy { max-width:57%; }
+}
+html { scroll-padding-top:84px; }
+@media (max-width:767px) {
+  .gym-app-shell header[aria-label="Trainer navigation"] { position:relative; top:auto; }
+  html { scroll-padding-top:12px; }
+}
