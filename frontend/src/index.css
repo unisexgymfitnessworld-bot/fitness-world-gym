@@ -982,3 +982,19 @@ html { scroll-padding-top:84px; }
   .gym-app-shell header[aria-label="Trainer navigation"] { position:relative; top:auto; }
   html { scroll-padding-top:12px; }
 }
+.login-workspace-label { display:none; }
+.login-install-mobile { display:none; }
+@media (max-width:1023px) {
+  .login-workspace-label { display:flex; align-items:center; gap:7px; }
+  .login-workspace-label img { width:26px; height:26px; object-fit:contain; border-radius:50%; }
+  .login-form .login-form-logo { display:none; }
+  .login-form > div:first-child { display:block; }
+  .login-form > div:first-child p { display:none; }
+  .login-trainer-art { top:10px; bottom:auto; object-position:top right; max-height:none; }
+  .login-install-desktop { display:none; }
+  .login-install-mobile { display:block; border-top:1px solid var(--border-default); padding-top:10px; }
+  .login-install-mobile summary { display:flex; align-items:center; gap:8px; min-height:38px; cursor:pointer; color:var(--text-secondary); font-size:13px; font-weight:700; list-style:none; }
+  .login-install-mobile summary::after { content:"+"; margin-left:auto; font-size:18px; }
+  .login-install-mobile[open] summary::after { content:"−"; }
+  .login-install-mobile summary::-webkit-details-marker { display:none; }
+}

@@ -114,7 +114,10 @@ export function Login() {
             </div>
             <div className="login-welcome-content">
               <div className="login-welcome-copy">
-                <p className="text-xs font-bold uppercase tracking-[.16em] text-brand-primary">Trainer workspace</p>
+                <div className="login-workspace-label">
+                  <img src="/brand/fitness-world-logo-tight.png" alt="Fitness World logo" />
+                  <p className="text-xs font-bold uppercase tracking-[.16em] text-brand-primary">Trainer workspace</p>
+                </div>
                 <h1 className="mt-1 text-3xl font-black leading-tight text-text-primary lg:text-5xl">Welcome to Fitness World.</h1>
                 <p className="mt-2 text-sm font-medium leading-6 text-text-secondary">Manage members, payments and visits in one place.</p>
               </div>
@@ -136,7 +139,7 @@ export function Login() {
             transition={{ duration: 0.22, delay: 0.04, ease: "easeOut" }}
           >
             <div className="grid gap-4 lg:gap-5">
-              <div className="grid h-24 w-24 place-items-center overflow-hidden rounded-full border border-border-default bg-brand-white shadow-sm lg:h-28 lg:w-28">
+              <div className="login-form-logo grid h-24 w-24 place-items-center overflow-hidden rounded-full border border-border-default bg-brand-white shadow-sm lg:h-28 lg:w-28">
                 <img className="safe-logo-img h-full w-full object-contain p-2 rounded-full" src="/brand/fitness-world-logo-tight.png" alt="Fitness World logo" />
               </div>
               <div>
@@ -401,7 +404,18 @@ interface AppInstallPanelProps {
   onInstall: () => void;
 }
 
-function AppInstallPanel({ canInstall, installStatus, isIos, isMacSafari, isStandalone, onInstall }: AppInstallPanelProps) {
+function AppInstallPanel(props: AppInstallPanelProps) {
+  if (props.canInstall || props.isStandalone || props.installStatus === "installed") return <AppInstallDetails {...props} />;
+  return <>
+    <div className="login-install-desktop"><AppInstallDetails {...props} /></div>
+    <details className="login-install-mobile">
+      <summary><Smartphone size={17} /> Install GymOS</summary>
+      <AppInstallDetails {...props} />
+    </details>
+  </>;
+}
+
+function AppInstallDetails({ canInstall, installStatus, isIos, isMacSafari, isStandalone, onInstall }: AppInstallPanelProps) {
   if (isStandalone || installStatus === "installed") {
     return (
       <div className="mt-2 flex items-center gap-3 rounded-[var(--radius-card)] border border-green-100 bg-green-50 px-4 py-3 text-[13px] font-bold text-status-active">
@@ -490,7 +504,7 @@ function AppInstallPanel({ canInstall, installStatus, isIos, isMacSafari, isStan
             Install GymOS from browser menu
           </div>
           <p className="mt-1 text-[12px] font-semibold leading-5 text-text-muted">
-            After deploy, supported browsers show the install option automatically.
+            Use your browser’s install or Add to Home Screen option when available.
           </p>
         </div>
       )}
