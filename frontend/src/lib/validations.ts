@@ -72,9 +72,9 @@ export const accountUpdateSchema = z.object({
 });
 
 export const memberInputSchema = z.object({
-  name: z.string().trim().min(1, "Required").max(120, "Keep the name under 120 characters"),
+  name: requiredText,
   phone: z.string().regex(/^\d{10}$/, "Phone must be exactly 10 digits"),
-  email: z.string().trim().max(254).refine((value) => value === "" || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value), "Enter a valid email or leave it blank").default(""),
+  email: z.union([z.literal(""), z.string().trim().email("Enter a valid member email")]).optional().default(""),
   age: z.coerce.number().int().min(12, "Age looks too low").max(90, "Age looks too high"),
   gender: z.enum(genderOptions),
   joinDate: isoDate,
@@ -82,23 +82,34 @@ export const memberInputSchema = z.object({
   heightCm: z.coerce.number().min(90, "Height looks too low").max(240, "Height looks too high"),
   goal: z.enum(goalOptions),
   goalOther: optionalText,
-  healthProblem: z.string().trim().max(500, "Keep under 500 characters").optional(),
-  specialInstruction: z.string().trim().max(500, "Keep under 500 characters").optional(),
-  warmupExercises: z.string().trim().max(500, "Keep under 500 characters").optional(),
-  flexibilityTraining: z.string().trim().max(500, "Keep under 500 characters").optional(),
-  cardioTraining: z.string().trim().max(500, "Keep under 500 characters").optional(),
+  healthProblem: optionalText,
+  specialInstruction: optionalText,
+  warmupExercises: optionalText,
+  flexibilityTraining: optionalText,
+  cardioTraining: optionalText,
   planType: z.enum(planOptions),
   membershipStart: isoDate,
   membershipDue: isoDate,
-  feesAmount: z.coerce.number().int("Fees must be whole rupees").min(0, "Fees cannot be negative"),
+  feesAmount: z.coerce.number().min(0, "Fees cannot be negative"),
   paymentStatus: z.enum(paymentOptions),
-  method: z.enum(paymentMethodOptions).default("Cash"),
+  initialPaymentMethod: z.enum(paymentMethodOptions).default("Cash"),
   avatar: z.string().optional(),
   trainingType: z.enum(trainingTypeOptions),
-  address: z.string().trim().max(500, "Keep the address under 500 characters").default(""),
+  address: z.string().trim().default(""),
   partialPaidAmount: z.coerce.number().min(0).default(0),
   balanceAmount: z.coerce.number().min(0).default(0),
+  smsReminderOptIn: z.boolean().default(false),
+  whatsappReminderOptIn: z.boolean().default(false),
+  whatsappReceiptOptIn: z.boolean().default(false),
+  smsReceiptOptIn: z.boolean().default(false),
+  emailReceiptOptIn: z.boolean().default(false),
 }).superRefine((value, ctx) => {
+  if (value.smsReceiptOptIn) {
+    ctx.addIssue({ code: "custom", path: ["smsReceiptOptIn"], message: "Payment receipts are sent by WhatsApp PDF only" });
+  }
+  if (value.emailReceiptOptIn) {
+    ctx.addIssue({ code: "custom", path: ["emailReceiptOptIn"], message: "Payment receipts are sent by WhatsApp PDF only" });
+  }
   if (value.goal === "Other" && !value.goalOther) {
     ctx.addIssue({
       code: "custom",
@@ -107,11 +118,11 @@ export const memberInputSchema = z.object({
     });
   }
 
-  if (value.membershipDue <= value.membershipStart) {
+  if (value.membershipDue < value.membershipStart) {
     ctx.addIssue({
       code: "custom",
       path: ["membershipDue"],
-      message: "Due date must be after the start date",
+      message: "Due date must be on or after the start date",
     });
   }
 
@@ -122,22 +133,18 @@ export const memberInputSchema = z.object({
         path: ["partialPaidAmount"],
         message: "Partial amount must be at least 1",
       });
-    } else if (value.partialPaidAmount > value.feesAmount) {
+    } else if (value.partialPaidAmount >= value.feesAmount) {
       ctx.addIssue({
         code: "custom",
         path: ["partialPaidAmount"],
-        message: "Partial amount cannot exceed fees amount",
+        message: "Partial amount must be less than fees; choose Paid if the full fee is settled",
       });
     }
   }
 });
 
-export const SMS_MESSAGE_MIN_LENGTH = 12;
-export const SMS_MESSAGE_MAX_LENGTH = 320;
-export const MIN_ACCOUNT_PASSWORD_LENGTH = 12;
-
 export const smsSchema = z.object({
-  message: z.string().trim().min(SMS_MESSAGE_MIN_LENGTH, "Message is too short").max(SMS_MESSAGE_MAX_LENGTH, "Message is too long"),
+  message: z.string().trim().min(12, "Message is too short").max(320, "Message is too long"),
 });
 
 export type LoginValues = z.infer<typeof loginSchema>;

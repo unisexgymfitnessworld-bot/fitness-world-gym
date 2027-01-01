@@ -1,4 +1,5 @@
-import { displayGoal, formatCurrency, formatDisplayDate, getMemberActionDueDate, getMemberDueKind } from "./utils";
+import { getMemberPendingAmount } from "./analytics";
+import { formatCurrency, formatDisplayDate, getMemberActionDueDate, getMemberDueKind } from "./utils";
 import type { Member } from "../types";
 
 export type MessageTemplateId =
@@ -54,9 +55,9 @@ export function createMessageForTemplate(member: Member, templateId: MessageTemp
 
   switch (templateId) {
     case "pending-payment":
-      return `Hi ${member.name}, your Fitness World fee payment of ${formatCurrency(member.feesAmount)} is still pending. Please clear it at the gym desk or share the payment update. - Fitness World`;
+      return `Hi ${member.name}, ${formatCurrency(getMemberPendingAmount(member))} is still due for your Fitness World membership. Please clear it at the gym desk or share the payment update. - Fitness World`;
     case "partial-payment":
-      return `Hi ${member.name}, ${formatCurrency(member.balanceAmount)} is still pending for your Fitness World plan. Please clear the balance to keep your record updated. - Fitness World`;
+      return `Hi ${member.name}, ${formatCurrency(getMemberPendingAmount(member))} is still pending for your Fitness World plan. Please clear the balance to keep your record updated. - Fitness World`;
     case "renewal-due":
       return `Hi ${member.name}, your Fitness World ${dueKind} is due on ${actionDate}. Please renew before the date to continue training without interruption. - Fitness World`;
     case "expired-plan":
@@ -64,7 +65,7 @@ export function createMessageForTemplate(member: Member, templateId: MessageTemp
     case "inactive-member":
       return `Hi ${member.name}, we have not seen you at Fitness World recently. Please visit the gym so we can keep your fitness progress on track. - Fitness World`;
     case "progress-follow-up":
-      return `Hi ${member.name}, checking in on your ${displayGoal(member).toLowerCase()} progress at Fitness World. Visit the gym and we will review your workout and body progress. - Fitness World`;
+      return `Hi ${member.name}, checking in on your ${member.goal.toLowerCase()} progress at Fitness World. Visit the gym and we will review your workout and body progress. - Fitness World`;
   }
 }
 

@@ -16,8 +16,6 @@ describe("member insight helpers", () => {
         newStartDate: "2026-04-10",
         newDueDate: "2026-07-10",
         amount: 4500,
-        arrearsCarried: 0,
-        oldAmount: 1800,
         paymentStatus: "Paid",
         renewedOn: "2026-04-10",
         createdAt: "2026-04-10T05:00:00.000Z",
@@ -32,8 +30,6 @@ describe("member insight helpers", () => {
         newStartDate: "2026-07-10",
         newDueDate: "2026-08-10",
         amount: 1800,
-        arrearsCarried: 0,
-        oldAmount: 4500,
         paymentStatus: "Pending",
         renewedOn: "2026-07-10",
         createdAt: "2026-07-10T05:00:00.000Z",
@@ -46,36 +42,6 @@ describe("member insight helpers", () => {
       latestRenewedOn: "2026-07-10",
       totalAmount: 6300,
       pendingAmount: 1800,
-    });
-  });
-
-  it("adds carried arrears to the total and subtracts collected cash from pending", () => {
-    const history: RenewalHistoryEntry[] = [
-      {
-        id: "r-3",
-        memberId: "m-1",
-        oldPlanType: "1 Month",
-        newPlanType: "1 Month",
-        oldStartDate: "2026-10-01",
-        oldDueDate: "2026-11-01",
-        newStartDate: "2026-11-01",
-        newDueDate: "2026-12-01",
-        amount: 1800,
-        arrearsCarried: 1800,
-        collectedAmount: 2000,
-        oldAmount: 1800,
-        paymentStatus: "Partially Paid",
-        renewedOn: "2026-11-01",
-        createdAt: "2026-11-01T05:00:00.000Z",
-      },
-    ];
-
-    assert.deepEqual(summarizeRenewalHistory(history), {
-      count: 1,
-      latestPlan: "1 Month",
-      latestRenewedOn: "2026-11-01",
-      totalAmount: 3600,
-      pendingAmount: 1600,
     });
   });
 

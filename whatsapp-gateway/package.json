@@ -1,0 +1,31 @@
+{
+  "name": "whatsapp-gateway",
+  "version": "1.4.1",
+  "description": "Persistent, authenticated WhatsApp gateway service for Fitness World GymOS",
+  "main": "index.js",
+  "type": "module",
+  "scripts": {
+    "start": "node index.js",
+    "check": "node --check index.js && node --check incoming-sender.js && node --check inbound-claims.js && node --check gateway-app.js && node --check auth-state.js && node --check connection-recovery.js && node --check delivery-store.js && node --check backup-auth.js && node --check restore-auth.js && node --check backup-codec.js",
+    "backup:auth": "node backup-auth.js",
+    "restore:auth": "node restore-auth.js",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "@hapi/boom": "^10.0.1",
+    "@whiskeysockets/baileys": "7.3.1",
+    "better-sqlite3": "12.11.1",
+    "express": "^4.19.2",
+    "pdf-lib": "1.17.1",
+    "pino": "^9.0.0",
+    "qrcode": "^1.5.3"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "allowScripts": {
+    "@whiskeysockets/baileys@7.3.1": true,
+    "protobufjs@7.6.6": true,
+    "better-sqlite3@12.11.1": true
+  }
+}

@@ -1,44 +1,33 @@
-import { CheckCircle2, Clock3, Info, Send } from "lucide-react";
+import { CheckCircle2, MessageCircle, Send } from "lucide-react";
 import { motion } from "motion/react";
-import { useEffect, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { formatPhone } from "../../lib/utils";
 import { createMessageForTemplate, getDefaultMessageTemplate, messageTemplateOptions, type MessageTemplateId } from "../../lib/messageTemplates";
 import { smsSchema } from "../../lib/validations";
-import type { Member, NotifyChannelChoice, SmsSendResult } from "../../types";
+import type { Member } from "../../types";
 import { Button } from "../ui/Button";
 import { Modal } from "../ui/Modal";
-
-const reminderTemplates: MessageTemplateId[] = ["renewal-due", "expired-plan"];
-
-// Email is bills-only (receipts/statements); WhatsApp is switched off gym-wide:
-// reminders go by SMS.
-const channelOptions: { value: NotifyChannelChoice; label: string }[] = [
-  { value: "auto", label: "Auto (SMS)" },
-  { value: "sms", label: "SMS" },
-];
 
 interface SmsModalProps {
   member: Member | null;
   open: boolean;
   initialTemplate?: MessageTemplateId;
   onClose: () => void;
-  onSend: (memberId: string, message: string, markReminder: boolean, channel: NotifyChannelChoice) => Promise<SmsSendResult | void> | SmsSendResult | void;
+  onSend: (memberId: string, message: string, type: "sms" | "whatsapp") => Promise<void> | void;
 }
 
 export function SmsModal({ member, open, initialTemplate, onClose, onSend }: SmsModalProps) {
   const [templateId, setTemplateId] = useState<MessageTemplateId>("renewal-due");
   const [message, setMessage] = useState("");
-  const [channel, setChannel] = useState<NotifyChannelChoice>("auto");
-  const [sentVia, setSentVia] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [sent, setSent] = useState(false);
-  const [queued, setQueued] = useState(false);
-  const [demoNotSent, setDemoNotSent] = useState(false);
+  const [sentType, setSentType] = useState<"sms" | "whatsapp" | null>(null);
   const [sending, setSending] = useState(false);
-  const [confirmOverwrite, setConfirmOverwrite] = useState(false);
-  const [pendingTemplate, setPendingTemplate] = useState<MessageTemplateId | null>(null);
+  const sendInFlight = useRef(false);
+  const messageId = useId();
+  const cleanPhone = member ? member.phone.replace(/\D/g, "") : "";
+  const whatsAppHref = member ? `https://wa.me/91${cleanPhone.slice(-10)}?text=${encodeURIComponent(message)}` : "#";
 
-  const resetKey = `${open ? "open" : "closed"}-${member?.id ?? "none"}-${initialTemplate ?? "default"}`;
   useEffect(() => {
     if (!member) {
       setMessage("");
@@ -49,35 +38,21 @@ export function SmsModal({ member, open, initialTemplate, onClose, onSend }: Sms
     setMessage(createMessageForTemplate(member, nextTemplate));
     setError(null);
     setSent(false);
-    setQueued(false);
-    setDemoNotSent(false);
+    setSentType(null);
     setSending(false);
-    setConfirmOverwrite(false);
-    setChannel("auto");
-    setSentVia(null);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [resetKey]);
+  }, [initialTemplate, member, member?.id, open]);
 
-  function chooseTemplate(nextTemplate: MessageTemplateId, force = false): void {
-    if (member && !force && message !== "" && message !== createMessageForTemplate(member, templateId)) {
-      setPendingTemplate(nextTemplate);
-      setConfirmOverwrite(true);
-      return;
-    }
-    setConfirmOverwrite(false);
-    setPendingTemplate(null);
+  function chooseTemplate(nextTemplate: MessageTemplateId): void {
     setTemplateId(nextTemplate);
     if (member) {
       setMessage(createMessageForTemplate(member, nextTemplate));
     }
     setError(null);
     setSent(false);
-    setQueued(false);
-    setDemoNotSent(false);
   }
 
-  async function submit(): Promise<void> {
-    if (!member) {
+  async function submit(type: "sms" | "whatsapp"): Promise<void> {
+    if (!member || sendInFlight.current) {
       return;
     }
     const parsed = smsSchema.safeParse({ message });
@@ -85,59 +60,30 @@ export function SmsModal({ member, open, initialTemplate, onClose, onSend }: Sms
       setError(parsed.error.issues[0]?.message ?? "Check the message");
       return;
     }
-    if (channel === "email") {
-      setError("Email is only used for bills. Reminders go by SMS.");
-      return;
-    }
+    sendInFlight.current = true;
     setSending(true);
     setError(null);
     try {
-      const result = await onSend(member.id, parsed.data.message, reminderTemplates.includes(templateId), channel);
-      const via = result && typeof result === "object" && result.channel
-        ? result.channel === "whatsapp" ? "WhatsApp" : result.channel === "email" ? "email" : "SMS"
-        : null;
-      setSentVia(via);
-      if (result && typeof result === "object" && result.status === "queued") {
-        setQueued(true);
-      } else if (result && typeof result === "object" && result.status === "demo") {
-        setDemoNotSent(true);
-      } else {
-        setSent(true);
-      }
+      await onSend(member.id, parsed.data.message, type);
+      setSentType(type);
+      setSent(true);
     } catch (caught) {
-      const message = caught instanceof Error ? caught.message : "Unable to send message";
+      const message = caught instanceof Error ? caught.message : `Unable to send ${type}`;
       setError(message);
     } finally {
+      sendInFlight.current = false;
       setSending(false);
     }
   }
 
   return (
-    <Modal open={open && member !== null} title="Message Member" onClose={onClose} disableBackdropClose>
+    <Modal open={open && member !== null} title="Message Member" onClose={onClose} closeDisabled={sending}>
       {member ? (
         <div className="grid gap-5">
-          <div className="rounded-[var(--radius-card)] bg-surface-raised p-4">
+          <div className="rounded-card bg-surface-raised p-4">
             <p className="text-[17px] font-bold text-text-primary">{member.name}</p>
             <p className="font-mono text-[13px] text-text-secondary">{formatPhone(member.phone)}</p>
           </div>
-
-          <label className="grid gap-2 text-[15px] font-semibold text-text-primary">
-            Channel
-            <select
-              className="studio-input px-4 py-3 text-[15px] font-semibold text-text-primary"
-              value={channel}
-              onChange={(event) => setChannel(event.target.value as NotifyChannelChoice)}
-            >
-              {channelOptions.map((option) => (
-                <option key={option.value} value={option.value} disabled={option.value === "email" && !member.email}>
-                  {option.label}
-                </option>
-              ))}
-            </select>
-            <span className="text-[12px] font-semibold leading-5 text-text-muted">
-              Auto uses SMS. WhatsApp is switched off.
-            </span>
-          </label>
 
           <label className="grid gap-2 text-[15px] font-semibold text-text-primary">
             Template
@@ -157,62 +103,50 @@ export function SmsModal({ member, open, initialTemplate, onClose, onSend }: Sms
             </span>
           </label>
 
-          {confirmOverwrite && pendingTemplate ? (
-            <div className="flex flex-wrap items-center gap-2 rounded-[var(--radius-card)] border border-amber-200 bg-amber-50 px-3 py-2.5">
-              <span className="text-[13px] font-bold text-amber-800">Replace your edited message with this template?</span>
-              <Button variant="secondary" className="!px-3 !py-1.5 text-[13px]" onClick={() => chooseTemplate(pendingTemplate, true)}>
-                Replace
-              </Button>
-              <Button variant="secondary" className="!px-3 !py-1.5 text-[13px]" onClick={() => { setConfirmOverwrite(false); setPendingTemplate(null); }}>
-                Keep mine
-              </Button>
-            </div>
-          ) : null}
-
-          <label className="grid gap-2 text-[15px] font-semibold text-text-primary">
+          <label htmlFor={messageId} className="grid gap-2 text-[15px] font-semibold text-text-primary">
             Message
             <textarea
+              id={messageId}
               value={message}
               onChange={(event) => setMessage(event.target.value)}
+              aria-invalid={Boolean(error)}
+              aria-describedby={error ? `${messageId}-error` : undefined}
               className="studio-input min-h-36 px-4 py-3 text-[15px] font-normal text-text-primary placeholder:text-text-muted"
             />
-            <span className="text-[12px] font-semibold text-text-muted">
-              {message.length} characters · ~{Math.max(1, Math.ceil(message.length / 160))} SMS segment{Math.max(1, Math.ceil(message.length / 160)) === 1 ? "" : "s"}
-            </span>
-            {error ? <span className="text-[13px] font-semibold text-status-expired">{error}</span> : null}
+            {error ? <span id={`${messageId}-error`} role="alert" className="text-[13px] font-semibold text-status-expired">{error}</span> : null}
           </label>
 
           {sent ? (
-            <motion.div className="flex items-center gap-3 rounded-[var(--radius-card)] bg-green-50 p-4 text-status-active" initial={{ scale: 0 }} animate={{ scale: [0, 1.2, 1] }} transition={{ duration: 0.3 }}>
+            <motion.div className="flex items-center gap-3 rounded-card bg-green-50 p-4 text-status-active" initial={{ scale: 0 }} animate={{ scale: [0, 1.2, 1] }} transition={{ duration: 0.3 }}>
               <CheckCircle2 size={22} />
-              <span className="text-[15px] font-bold">{sentVia ?? "Message"} accepted{sentVia === "SMS" ? ` for ${formatPhone(member.phone)}` : ""} — track delivery in Recent Messages.</span>
+              <span className="text-[15px] font-bold">Message sent via {sentType === "whatsapp" ? "WhatsApp Gateway" : "SMS Fast2SMS"}</span>
             </motion.div>
           ) : null}
 
-          {queued ? (
-            <motion.div className="flex items-center gap-3 rounded-[var(--radius-card)] bg-amber-50 p-4 text-amber-700" initial={{ scale: 0 }} animate={{ scale: [0, 1.2, 1] }} transition={{ duration: 0.3 }}>
-              <Clock3 size={22} />
-              <span className="text-[15px] font-bold">{sentVia ?? "Message"} queued — it will send automatically when the service is back.</span>
-            </motion.div>
-          ) : null}
-
-          {demoNotSent ? (
-            <motion.div className="flex items-center gap-3 rounded-[var(--radius-card)] bg-sky-50 p-4 text-sky-700" initial={{ scale: 0 }} animate={{ scale: [0, 1.2, 1] }} transition={{ duration: 0.3 }}>
-              <Info size={22} />
-              <span className="text-[15px] font-bold">Demo mode — this message preview was not actually sent.</span>
-            </motion.div>
-          ) : null}
-
-          {sent || queued || demoNotSent ? (
-            <Button onClick={onClose} className="w-full text-[15px] font-bold">
-              Done
+          <div className="grid gap-2 grid-cols-1 sm:grid-cols-3">
+            <a
+              className="focus-ring inline-flex min-h-11 items-center justify-center gap-1.5 rounded-[var(--radius-card)] border border-green-200 bg-green-50 px-2 text-[13px] font-bold text-status-active transition-all hover:border-green-300 hover:bg-green-100"
+              href={whatsAppHref}
+              target="_blank"
+              rel="noreferrer"
+            >
+              <MessageCircle size={16} />
+              Open WA (Manual)
+            </a>
+            <Button
+              variant="secondary"
+              className="!border-emerald-200 !bg-emerald-50/50 !text-emerald-700 hover:!bg-emerald-100 px-2 text-[13px] font-bold"
+              onClick={() => void submit("whatsapp")}
+              disabled={sent || sending}
+            >
+              <MessageCircle size={16} />
+              {sending ? "Sending..." : "Send WA Gateway"}
             </Button>
-          ) : (
-            <Button onClick={() => void submit()} disabled={sending} className="w-full text-[15px] font-bold">
+            <Button onClick={() => void submit("sms")} disabled={sent || sending} className="px-2 text-[13px] font-bold">
               <Send size={16} />
-              {sending ? "Sending..." : channel === "auto" ? "Send" : `Send via ${channel === "email" ? "Email" : "SMS"}`}
+              {sending ? "Sending..." : "Send SMS"}
             </Button>
-          )}
+          </div>
         </div>
       ) : null}
     </Modal>

@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 340" fill="none">
+<defs>
+<linearGradient id="skin" x2=".8" y2="1"><stop stop-color="#ffd7ad"/><stop offset=".55" stop-color="#eaa476"/><stop offset="1" stop-color="#bd704d"/></linearGradient>
+<linearGradient id="shirt" x2="1" y2="1"><stop stop-color="#e93d70"/><stop offset="1" stop-color="#8d133b"/></linearGradient>
+</defs>
+<ellipse cx="155" cy="326" rx="105" ry="9" fill="#a71949" opacity=".13"/>
+<path d="M103 195 Q74 184 60 155 L38 111 Q32 100 23 105 Q15 109 20 124 L39 179 Q49 213 91 229Z" fill="url(#skin)" stroke="#b56a4c" stroke-width="2"/>
+<path d="M20 116 Q10 109 12 99 L17 76 Q20 70 24 76 L23 90 L28 69 Q32 64 35 70 L32 91 L39 75 Q45 71 46 78 L39 101 Q50 92 55 99 Q58 104 48 111 L37 124Z" fill="url(#skin)" stroke="#b56a4c" stroke-width="2" stroke-linejoin="round"/>
+<path d="M201 191 Q235 185 245 210 L265 247 Q272 264 255 274 Q242 281 229 264 L204 238Z" fill="url(#skin)" stroke="#b56a4c" stroke-width="2"/>
+<path d="M94 176 Q111 162 131 158 L172 158 Q197 163 215 179 L227 212 L211 233 L206 310 Q153 329 96 310 L89 232 L75 211Z" fill="url(#shirt)" stroke="#8d173d" stroke-width="2"/>
+<path d="M128 143 L127 166 Q150 187 174 165 L172 141Z" fill="url(#skin)"/>
+<path d="M112 86 Q109 57 150 52 Q190 52 191 92 L185 125 Q176 151 151 155 Q127 151 117 126Z" fill="url(#skin)" stroke="#b56a4c" stroke-width="2"/>
+<path d="M112 101 Q101 79 111 62 Q118 42 144 42 Q158 34 179 47 Q197 53 194 82 L186 101 L181 77 Q163 82 149 65 Q137 79 118 79 L119 103Z" fill="#30252a"/>
+<path d="M125 101 Q132 96 139 100 M160 100 Q170 96 177 101" stroke="#533529" stroke-width="3" stroke-linecap="round"/>
+<circle cx="134" cy="105" r="3" fill="#30252a"/><circle cx="169" cy="105" r="3" fill="#30252a"/>
+<path d="M138 126 Q151 139 166 125" fill="#fff" stroke="#a45b42" stroke-width="2" stroke-linejoin="round"/>
+<path d="M103 205 Q124 214 144 209 M159 209 Q184 214 203 204" stroke="#f37999" opacity=".65" stroke-width="2"/>
+<path d="M132 226 L151 240 L171 225" stroke="#f9a6bb" stroke-width="3" stroke-linecap="round"/>
+<path d="M98 305 Q149 316 207 305 L214 332 L91 332Z" fill="#302936"/>
+</svg>

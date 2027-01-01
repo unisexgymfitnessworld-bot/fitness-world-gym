@@ -1,0 +1,9 @@
+.env
+.env.*
+!.env.example
+auth_info/
+data/
+*.sqlite
+*.sqlite-*
+*.log
+node_modules/

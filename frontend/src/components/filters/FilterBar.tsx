@@ -1,7 +1,8 @@
 import { CalendarClock, IndianRupee, Search, SlidersHorizontal, X, ChevronDown, ChevronUp } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
-import { useEffect, useMemo, useState } from "react";
-import { cn, daysUntil, displayMemberStatus, displayPaymentStatus, getDisplayStatus, getMemberActionDueDate } from "../../lib/utils";
+import { useMemo, useState } from "react";
+import { cn, daysUntil, getDisplayMemberStatus, getMemberActionDueDate, isPlanLessThanOneMonth, todayISO } from "../../lib/utils";
+import { getMemberPendingAmount } from "../../lib/analytics";
 import { goalOptions, type MemberFilters, paymentOptions, type Member, trainingTypeOptions, planOptions } from "../../types";
 
 interface FilterBarProps {
@@ -14,26 +15,26 @@ interface FilterBarProps {
 export function FilterBar({ filters, resultCount, onChange, members }: FilterBarProps) {
   const selectClassName = "studio-select min-h-10 w-full px-3 text-[14px] font-semibold lg:min-h-11 lg:text-[15px] bg-brand-white";
 
-  const statusHelp: Record<"All" | "Active" | "Expired" | "Suspended" | "Deleted", string> = useMemo(
+  const statusHelp: Record<"All" | "Scheduled" | "Active" | "Expired" | "Suspended" | "Deleted", string> = useMemo(
     () => ({
-      All: `Show all ${members.filter((member) => getDisplayStatus(member) !== "Deleted").length} members in this trainer workspace`,
-      Active: `Show ${members.filter((member) => getDisplayStatus(member) === "Active").length} training members`,
-      Expired: `Show ${members.filter((member) => getDisplayStatus(member) === "Expired").length} ended members`,
-      Suspended: `Show ${members.filter((member) => getDisplayStatus(member) === "Suspended").length} stopped members`,
-      Deleted: `Show ${members.filter((member) => getDisplayStatus(member) === "Deleted").length} removed members`,
+      All: `Show all ${members.filter((member) => member.status !== "Deleted").length} members in this trainer workspace`,
+      Scheduled: `Show ${members.filter((member) => getDisplayMemberStatus(member) === "Scheduled").length} members waiting for a plan to start`,
+      Active: `Show ${members.filter((member) => getDisplayMemberStatus(member) === "Active").length} active members`,
+      Expired: `Show ${members.filter((member) => getDisplayMemberStatus(member) === "Expired").length} expired members`,
+      Suspended: `Show ${members.filter((member) => member.status === "Suspended").length} suspended members`,
+      Deleted: `Show ${members.filter((member) => member.status === "Deleted").length} deleted members`,
     }),
     [members],
   );
 
   const quickCounts = useMemo(() => {
-    const pending = members.filter((member) => member.status !== "Deleted" && member.paymentStatus === "Pending").length;
-    const partial = members.filter((member) => member.status !== "Deleted" && member.paymentStatus === "Partially Paid").length;
+    const eligible = members.filter((member) => member.status !== "Deleted");
+    const openBalance = eligible.filter((member) => getMemberPendingAmount(member) > 0).length;
     const dueSoon = members.filter((member) => {
       const remaining = daysUntil(getMemberActionDueDate(member));
-      // Same 7-day window as Plans Ending on the desk: one ending-soon number.
-      return member.status === "Active" && remaining >= 0 && remaining <= 7;
+      return getDisplayMemberStatus(member) === "Active" && !isPlanLessThanOneMonth(member) && remaining >= 0 && remaining <= 3;
     }).length;
-    return { pending, partial, dueSoon };
+    return { openBalance, dueSoon };
   }, [members]);
 
   const hasActiveFilters =
@@ -55,24 +56,6 @@ export function FilterBar({ filters, resultCount, onChange, members }: FilterBar
 
   // Keep advanced filters panel open if any advanced filter is currently active
   const [isOpen, setIsOpen] = useState(hasAdvancedFiltersActive);
-  useEffect(() => {
-    if (hasAdvancedFiltersActive) {
-      setIsOpen(true);
-    }
-  }, [hasAdvancedFiltersActive]);
-
-  // Debounce search so each keystroke doesn't re-filter the full dataset.
-  const [draft, setDraft] = useState(filters.query);
-  useEffect(() => {
-    setDraft(filters.query);
-  }, [filters.query]);
-  useEffect(() => {
-    if (draft === filters.query) {
-      return;
-    }
-    const timer = window.setTimeout(() => onChange("query", draft), 250);
-    return () => window.clearTimeout(timer);
-  }, [draft, filters.query, onChange]);
 
   function clearFilters(): void {
     onChange("query", "");
@@ -87,7 +70,7 @@ export function FilterBar({ filters, resultCount, onChange, members }: FilterBar
 
   const monthOptions = useMemo(() => {
     const months = new Set<string>();
-    const currentMonth = new Date().toISOString().slice(0, 7);
+    const currentMonth = todayISO().slice(0, 7);
     months.add(currentMonth);
 
     members.forEach((m) => {
@@ -122,8 +105,8 @@ export function FilterBar({ filters, resultCount, onChange, members }: FilterBar
           <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-text-muted lg:left-4" size={18} />
           <input
             aria-label="Search members"
-            value={draft}
-            onChange={(event) => setDraft(event.target.value)}
+            value={filters.query}
+            onChange={(event) => onChange("query", event.target.value)}
             className="studio-input w-full rounded-[var(--radius-card)] py-2 pl-10 pr-28 text-[14px] font-semibold lg:py-2.5 lg:pl-12 lg:pr-32 lg:text-[15px]"
             placeholder="Search name, phone, or reg no"
           />
@@ -167,79 +150,65 @@ export function FilterBar({ filters, resultCount, onChange, members }: FilterBar
       </div>
 
       {/* Quick Filters Row */}
-      <div className="scrollbar-hide flex min-w-0 max-w-full items-center gap-2 overflow-x-auto pb-0.5 border-t border-border-default/50 pt-3 lg:pt-4">
-        <div className="flex bg-surface-overlay p-0.5 rounded-[var(--radius-card)] gap-0.5 shrink-0">
-          {(["All", "Active", "Expired", "Suspended", "Deleted"] as const).map((status) => (
+      <div className="flex min-w-0 flex-col gap-2 border-t border-border-default/50 pt-3 lg:flex-row lg:items-center lg:pt-4">
+        <div className="grid min-w-0 grid-cols-3 gap-0.5 rounded-[var(--radius-card)] bg-surface-overlay p-0.5 sm:grid-cols-6 lg:shrink-0">
+          {(["All", "Scheduled", "Active", "Expired", "Suspended", "Deleted"] as const).map((status) => (
             <button
               key={status}
               type="button"
               aria-label={`${status} members filter. ${statusHelp[status]}`}
               title={statusHelp[status]}
               className={cn(
-                "focus-ring min-h-9 shrink-0 rounded-[10px] px-3.5 text-[13px] font-bold transition-all",
+                "focus-ring min-h-9 min-w-0 rounded-[10px] px-1.5 text-[11px] font-bold transition-all sm:px-3 sm:text-[13px]",
                 filters.status === status
-                  ? "bg-brand-primary text-brand-white shadow-sm"
+                  ? "bg-brand-primary text-brand-white shadow-[0_2px_8px_rgba(232,23,93,0.15)]"
                   : "text-text-secondary hover:text-text-primary",
               )}
               onClick={() => onChange("status", status)}
             >
-              {status === "All" ? "All" : displayMemberStatus(status)}
+              {status}
             </button>
           ))}
         </div>
 
-        <div className="h-5 w-[1px] bg-border-default shrink-0 mx-1" />
+        <div className="mx-1 hidden h-5 w-[1px] shrink-0 bg-border-default lg:block" />
+
+        <div className="flex min-w-0 gap-2">
 
         <button
           type="button"
-          aria-pressed={filters.payment === "Pending"}
-          title="Show members whose full fee is pending"
-          onClick={() => onChange("payment", filters.payment === "Pending" ? "All Payments" : "Pending")}
+          aria-pressed={filters.payment === "Open Balance"}
+          title="Show everyone with any outstanding balance, including prior plan fees"
+          onClick={() => onChange("payment", filters.payment === "Open Balance" ? "All Payments" : "Open Balance")}
           className={cn(
-            "focus-ring flex min-h-9 shrink-0 items-center gap-1.5 rounded-[var(--radius-card)] border px-3 text-[13px] font-bold transition-colors",
-            filters.payment === "Pending"
+            "focus-ring flex min-h-9 min-w-0 flex-1 items-center justify-center gap-1 rounded-[var(--radius-card)] border px-2 text-[11px] font-bold transition-colors sm:px-3 sm:text-[13px] lg:flex-none",
+            filters.payment === "Open Balance"
               ? "border-status-due bg-amber-50 text-status-due shadow-sm"
               : "border-border-default bg-brand-white text-text-secondary hover:border-brand-primary/40 hover:text-brand-primary",
           )}
         >
           <IndianRupee size={13} />
-          Not Paid
-          <span className="rounded-full bg-surface-overlay px-1.5 py-0.5 text-[10px] font-black">{quickCounts.pending}</span>
-        </button>
-
-        <button
-          type="button"
-          aria-pressed={filters.payment === "Partially Paid"}
-          title="Show members who paid partly and still have balance"
-          onClick={() => onChange("payment", filters.payment === "Partially Paid" ? "All Payments" : "Partially Paid")}
-          className={cn(
-            "focus-ring flex min-h-9 shrink-0 items-center gap-1.5 rounded-[var(--radius-card)] border px-3 text-[13px] font-bold transition-colors",
-            filters.payment === "Partially Paid"
-              ? "border-brand-primary bg-brand-primary-light text-brand-primary shadow-sm"
-              : "border-border-default bg-brand-white text-text-secondary hover:border-brand-primary/40 hover:text-brand-primary",
-          )}
-        >
-          <IndianRupee size={13} />
-          Half Paid
-          <span className="rounded-full bg-surface-overlay px-1.5 py-0.5 text-[10px] font-black">{quickCounts.partial}</span>
+          Balance Due
+          <span className="rounded-full bg-surface-overlay px-1.5 py-0.5 text-[10px] font-black">{quickCounts.openBalance}</span>
         </button>
 
         <button
           type="button"
           aria-pressed={filters.dueSoon}
-          title="Show members whose plan ends in the next 7 days"
+          title="Show active members whose plan renewal date is coming soon"
           onClick={() => onChange("dueSoon", !filters.dueSoon)}
           className={cn(
-            "focus-ring flex min-h-9 shrink-0 items-center gap-1.5 rounded-[var(--radius-card)] border px-3 text-[13px] font-bold transition-colors",
+            "focus-ring flex min-h-9 min-w-0 flex-1 items-center justify-center gap-1 rounded-[var(--radius-card)] border px-2 text-[11px] font-bold transition-colors sm:px-3 sm:text-[13px] lg:flex-none",
             filters.dueSoon 
               ? "border-sky-300 bg-sky-50 text-sky-700 shadow-sm" 
               : "border-border-default bg-brand-white text-text-secondary hover:border-brand-primary/40 hover:text-brand-primary",
           )}
         >
           <CalendarClock size={13} />
-          Ending in 7 Days
+          Due Soon
           <span className="rounded-full bg-surface-overlay px-1.5 py-0.5 text-[10px] font-black">{quickCounts.dueSoon}</span>
         </button>
+        </div>
       </div>
 
       {/* Advanced Filters Collapsible Section */}
@@ -311,15 +280,16 @@ export function FilterBar({ filters, resultCount, onChange, members }: FilterBar
                   className={selectClassName}
                 >
                   <option>All Payments</option>
+                  <option value="Open Balance">Any Balance Due</option>
                   {paymentOptions.map((payment) => (
-                    <option key={payment} value={payment}>{displayPaymentStatus(payment)}</option>
+                    <option key={payment}>{payment}</option>
                   ))}
                 </select>
               </div>
 
               {/* Month Select */}
               <div className="flex flex-col gap-1">
-                <span className="text-[10px] font-extrabold uppercase tracking-wider text-text-muted">Join/Start Month</span>
+                <span className="text-[10px] font-extrabold uppercase tracking-wider text-text-muted">Joining Month</span>
                 <select
                   aria-label="Month filter"
                   value={filters.month}

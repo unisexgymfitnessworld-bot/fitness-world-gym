@@ -1,0 +1,11 @@
+[Unit]
+Description=Create an encrypted Fitness World WhatsApp session backup
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/data/fitness-world/whatsapp-gateway
+EnvironmentFile=/etc/fitness-world/whatsapp-backup.env
+ExecStart=/usr/bin/docker compose run --rm -e AUTH_BACKUP_KEY whatsapp-gateway node /app/backup-auth.js
+TimeoutStartSec=5min

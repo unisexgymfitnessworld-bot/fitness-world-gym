@@ -1,9 +1,9 @@
 export const genderOptions = ["Male", "Female", "Other"] as const;
 export const goalOptions = ["Weight Loss", "Weight Gain", "Muscle Gain", "General Fitness", "Other"] as const;
-export const planOptions = ["1 Month", "3 Months", "6 Months", "1 Year", "Custom"] as const;
+export const planOptions = ["1 Month", "2 Months", "3 Months", "6 Months", "1 Year", "Custom"] as const;
 export const paymentOptions = ["Paid", "Pending", "Partially Paid"] as const;
 export const paymentMethodOptions = ["Cash", "UPI", "Card", "Bank Transfer", "Other"] as const;
-export const statusOptions = ["Active", "Expired", "Suspended", "Deleted"] as const;
+export const statusOptions = ["Scheduled", "Active", "Expired", "Suspended", "Deleted"] as const;
 export const trainingTypeOptions = ["Personal", "General", "Couple"] as const;
 
 export type Gender = (typeof genderOptions)[number];
@@ -48,18 +48,21 @@ export interface Member {
   paymentStatus: PaymentStatus;
   status: MemberStatus;
   smsSent3days: boolean;
+  smsReminderOptIn: boolean;
+  whatsappReminderOptIn: boolean;
+  whatsappReceiptOptIn?: boolean;
+  smsReceiptOptIn?: boolean;
+  emailReceiptOptIn?: boolean;
+  previousAccessUntil?: string;
+  smsReminderConsentAt?: string;
+  whatsappReminderConsentAt?: string;
   ownerUserId?: string;
   avatar?: string;
   trainingType: TrainingType;
   address: string;
   partialPaidAmount: number;
+  openingBalanceAmount: number;
   balanceAmount: number;
-  /** Unpaid amounts from closed periods. Never merged into feesAmount. */
-  arrearsAmount: number;
-  /** Credit paid ahead; offsets future cycles at renew. */
-  advanceAmount: number;
-  /** Lifetime cash collected (receipts + legacy). Reconciliation anchor. */
-  totalCollected: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -74,21 +77,88 @@ export interface TrainerAccount {
   currentUser: boolean;
 }
 
+export interface TrainerWorkspace {
+  members: Array<{ userId: string; workspaceOwnerUserId: string }>;
+  primaryOwnerUserId: string | null;
+}
+
+export interface OwnerReportSettings {
+  monthlyReportEnabled: boolean;
+  emailEnabled: boolean;
+  whatsappEnabled: boolean;
+  whatsappRecipient: string;
+  ownerEmails: string[];
+  emailConfigured: boolean;
+  schedule: string;
+  lastReport: null | {
+    periodStart: string;
+    createdAt: string;
+    sent: number;
+    pending: number;
+    failed: number;
+    unknown: number;
+  };
+}
+
+export interface MemberNotificationEvent {
+  id: string;
+  source: "manual" | "scheduled";
+  channel: "sms" | "whatsapp";
+  outcome: "sent" | "failed" | "unknown" | "pending" | "sending";
+  occurredAt: string;
+  scheduledFor?: string;
+  reminderType?: "renewal_3day" | "renewal_due" | "balance_overdue";
+  providerRequestId?: string | null;
+  errorCode?: string | null;
+  reviewedAt?: string | null;
+}
+
 export interface SystemConfigSettings {
   sms_enabled: string;
-  smsgate_username: string;
-  smsgate_password: string;
-  smsgate_device_id: string;
-  smsgate_sim_number: string;
+  sms_provider: "fast2sms" | "twilio" | "smsgate";
+  smsgate_username?: string;
+  smsgate_password?: string;
+  smsgate_device_id?: string;
+  whatsapp_enabled: string;
+  whatsapp_provider: "none" | "ultramsg" | "self_hosted";
+  whatsapp_gateway_url: string;
+  whatsapp_gateway_token: string;
+  developer_alert_whatsapp?: string;
+  whatsapp_instance_id: string;
+  whatsapp_token: string;
+  fast2sms_api_key: string;
   db_keep_alive_enabled: string;
   sms_auto_reminder_paused: string;
+  whatsapp_auto_reminder_paused: string;
+}
+
+export interface GatewayHealth {
+  status: "connected" | "disconnected" | "unavailable" | "unconfigured";
+  checked_at: string;
+  last_connected_at: string | null;
+  failure_count: number;
+  incident_started_at: string | null;
+  active_incident_id?: string | null;
+  last_metrics_at?: string | null;
+  uptime_seconds?: number | null;
+  memory_rss_mb?: number | null;
+  disk_total_mb?: number | null;
+  disk_free_mb?: number | null;
 }
 
 export interface DeveloperDiagnostics {
   api: "ok";
   supabase: "ok" | "error";
   smsConfigured: boolean;
-  smsgateConfigured: boolean;
+  whatsAppConfigured?: boolean;
+  gatewayHealth?: GatewayHealth | null;
+  gatewayAlertDeliveries?: Array<{
+    recipient_email: string;
+    status: "pending" | "sent" | "failed";
+    attempts: number;
+    last_error: string | null;
+    sent_at: string | null;
+  }>;
   memberOwnershipReady: boolean;
   orphanMembers: number;
   expiredActiveMembers: number;
@@ -100,147 +170,28 @@ export interface DeveloperDiagnostics {
   cron: {
     expiry: string;
     sms: string;
-    retrySweep?: string;
   };
   checkedAt: string;
   totalMembers?: number;
   totalAttendance?: number;
   settings?: SystemConfigSettings;
-  sms?: SmsReliabilityStats;
 }
 
-export type SmsLogStatus = "queued" | "sent" | "delivered" | "failed";
-export type SmsLogKind = "manual" | "reminder_3day" | "reminder_dueday" | "winback" | "receipt" | "test" | "balance_overdue";
-export type SmsLogProvider = "smsgate" | "openwa" | "appscript";
-
-export interface SmsLog {
+export interface DeveloperOrphanMember {
   id: string;
-  memberId: string | null;
-  memberName: string | null;
-  phone: string;
+  regNo: string;
+  name: string;
+  membershipStart: string;
+  membershipDue: string;
+  status: MemberStatus;
+}
+
+export interface OrphanAssignmentResult {
   message: string;
-  kind: SmsLogKind;
-  status: SmsLogStatus;
-  provider: SmsLogProvider;
-  providerMessageId: string | null;
-  smsgateState: string | null;
-  attempts: number;
-  lastError: string | null;
-  lastErrorCode: string | null;
-  nextRetryAt: string | null;
-  sentAt: string | null;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface SmsSendResult {
-  requestId: string | null;
-  status: "sent" | "queued" | "demo";
-  duplicate?: boolean;
-  channel?: NotifyChannel | null;
-}
-
-export interface SmsHealth {
-  configured: boolean;
-  smsEnabled: boolean;
-  autoPaused: boolean;
-  cloud: { reachable: boolean; latencyMs: number | null; error: string };
-  auth: { ok: boolean; error: string };
-  phone: {
-    devices: number;
-    matched: boolean;
-    name: string;
-    deviceId: string;
-    lastSeenAt: string | null;
-    lastSeenAgeMs: number | null;
-    freshness: "online" | "recent" | "stale" | "unknown";
-    simCards: { simNumber: number | null; carrierName: string; phoneNumber: string }[];
-    error: string;
-  };
-  whatsapp: { enabled: boolean; configured: boolean; reachable: boolean; sessionStatus: string; error: string };
-  email: { enabled: boolean; configured: boolean; reachable: boolean; error: string };
-  outbox: { logsReady: boolean; queued: number; failedLast24h: number; sentToday: number; deliveredToday: number };
-  lastRun: { at: string | null; sent: number; failed: number; queued: number; skipped: number; error: string };
-  checkedAt: string;
-  latencyMs: number;
-}
-
-export interface SmsReliabilityStats {
-  logsReady: boolean;
-  queued: number;
-  failedLast24h: number;
-  sentToday: number;
-  deliveredToday: number;
-  lastRunAt: string | null;
-  lastRunSent: number;
-  lastRunFailed: number;
-  lastRunQueued: number;
-  lastRunSkipped: number;
-  lastRunError: string;
-  lastRetryAt: string | null;
-  lastRetrySent: number;
-  lastExpiryRunAt: string | null;
-  lastExpiryChanged: number;
-}
-
-export interface SmsSettingsState {
-  sms_enabled: string;
-  smsgate_username: string;
-  smsgate_password: string;
-  smsgate_password_configured?: boolean;
-  smsgate_device_id: string;
-  smsgate_sim_number: string;
-  sms_auto_reminder_paused: string;
-  wa_enabled: string;
-  wa_base_url: string;
-  wa_api_key: string;
-  wa_api_key_configured?: boolean;
-  wa_session_id: string;
-  email_enabled: string;
-  appscript_url: string;
-  appscript_secret: string;
-  appscript_secret_configured?: boolean;
-  notify_channel_order: string;
-}
-
-export interface SmsStatus {
-  smsEnabled: boolean;
-  smsConfigured: boolean;
-  smsgateConfigured: boolean;
-  waEnabled: boolean;
-  waConfigured: boolean;
-  emailEnabled: boolean;
-  emailConfigured: boolean;
-  settings: SmsSettingsState;
-}
-
-export type NotifyChannel = "whatsapp" | "sms" | "email";
-export type NotifyChannelChoice = NotifyChannel | "auto";
-
-/** Receipt/bill sending: SMS + Email (WhatsApp joins when the gym connects it). */
-export type BillChannel = "sms" | "email" | "auto";
-export type DeliveryStatus = "sent" | "delivered" | "queued" | "failed" | "skipped";
-
-export interface ReceiptDelivery {
-  sms?: DeliveryStatus;
-  email?: DeliveryStatus;
-}
-
-export interface ResendResult {
-  receiptId: string;
-  receiptNo: string;
-  sms?: DeliveryStatus;
-  email?: DeliveryStatus;
-}
-
-export interface StatementResult {
-  status?: DeliveryStatus;
-  channel?: NotifyChannel | null;
-  error?: string;
-  duplicate?: boolean;
-  dryRun?: boolean;
-  sms?: string | null;
-  email?: string | null;
+  memberId: string;
+  regNo: string;
+  receipts: number;
+  renewals: number;
 }
 
 export interface LogEntry {
@@ -255,7 +206,6 @@ export interface MemberInput {
   name: string;
   phone: string;
   email?: string;
-  method?: PaymentMethod;
   age: number;
   gender: Gender;
   joinDate: string;
@@ -278,8 +228,12 @@ export interface MemberInput {
   address: string;
   partialPaidAmount: number;
   balanceAmount: number;
-  /** Create idempotency key (one per sheet open; ignored on edit). */
-  clientRequestId?: string;
+  initialPaymentMethod?: PaymentMethod;
+  smsReminderOptIn: boolean;
+  whatsappReminderOptIn: boolean;
+  whatsappReceiptOptIn?: boolean;
+  smsReceiptOptIn?: boolean;
+  emailReceiptOptIn?: boolean;
 }
 
 export interface AttendanceEntry {
@@ -290,21 +244,102 @@ export interface AttendanceEntry {
   createdAt: string;
 }
 
+export interface GymClosure {
+  id: string;
+  closureDate: string;
+  name: string;
+  createdAt: string;
+}
+
+export interface ReminderDeliveryIssue {
+  id: string;
+  memberId: string;
+  reminderType: "renewal_3day" | "renewal_due" | "balance_overdue";
+  channel: "sms" | "whatsapp";
+  scheduledFor: string;
+  status: "failed" | "unknown";
+  attemptCount: number;
+  nextAttemptAt: string;
+  lastErrorCode?: string;
+  updatedAt: string;
+}
+
+export interface PaymentClaim {
+  id: string;
+  providerMessageId: string;
+  senderPhone: string;
+  memberId: string | null;
+  matchStatus: "matched" | "unmatched" | "ambiguous";
+  message: string;
+  receivedAt: string;
+  status: "pending";
+  memberName: string | null;
+  memberRegNo: string | null;
+  memberBalance: number;
+}
+
+export interface NotificationDeliverySummary {
+  sentToday: number;
+  sentThisMonth: number;
+  smsSentThisMonth: number;
+  whatsappSentThisMonth: number;
+  remindersQueued: number;
+  remindersFailed: number;
+  remindersUnknown: number;
+  messagesFailedThisMonth: number;
+  messagesUnknownThisMonth: number;
+  lastSentAt?: string | null;
+  asOf?: string;
+}
+
+export interface NotificationSendResult {
+  channel: "sms" | "whatsapp";
+  status: "sent" | "failed" | "unknown" | "unavailable";
+  requestId?: string;
+  errorCode?: string;
+}
+
+export interface NotificationSendResponse {
+  requestId: string;
+  results?: NotificationSendResult[];
+  partial?: boolean;
+}
+
 export interface PaymentReceipt {
   id: string;
   memberId: string;
   receiptNo: string;
   paidOn: string;
+  membershipStart?: string;
   amount: number;
+  openingBalanceAmount?: number;
   method: PaymentMethod;
   note: string;
   createdAt: string;
-  /** Oldest-first allocation lines (absent on pre-bucket receipts). */
-  arrearsApplied?: number;
-  cycleApplied?: number;
-  advanceApplied?: number;
-  /** Latest per-channel send state (absent when nothing sent yet). */
-  delivery?: ReceiptDelivery;
+  deliveryStatus?: "pending" | "sending" | "sent" | "failed" | "unknown" | "skipped";
+  deliveryError?: string;
+  deliveryChannels?: Array<{
+    channel: "email" | "sms";
+    status: "pending" | "sending" | "sent" | "failed" | "unknown" | "skipped";
+    error?: string;
+  }>;
+}
+
+export interface PaymentReceiptSummary {
+  allTimeCollectedAmount: number;
+  thisMonthCollectedAmount: number;
+  rangeCollectedAmount: number;
+  rangeMemberIds: string[];
+  activityMemberCount: number;
+  activityMemberIds: string[];
+  rangeNewMemberCount: number;
+  rangeRenewalCount: number;
+  currentMonthActivityMemberCount: number;
+  currentMonthNewMemberCount: number;
+  currentMonthRenewalCount: number;
+  monthCollectedAmount: number;
+  monthReceiptCount: number;
+  monthMemberCount: number;
 }
 
 export interface PaymentReceiptInput {
@@ -313,24 +348,20 @@ export interface PaymentReceiptInput {
   method: PaymentMethod;
   note?: string;
   receiptNo?: string;
-  clientRequestId?: string;
+  idempotencyKey: string;
 }
 
 export interface RenewalHistoryEntry {
   id: string;
   memberId: string;
   oldPlanType: PlanType;
-  oldAmount: number;
   newPlanType: PlanType;
   oldStartDate: string;
   oldDueDate: string;
   newStartDate: string;
   newDueDate: string;
   amount: number;
-  arrearsCarried: number;
   paymentStatus: PaymentStatus;
-  /** Cash collected at renewal time; absent on rows written before it was stored. */
-  collectedAmount?: number;
   renewedOn: string;
   createdAt: string;
 }
@@ -339,13 +370,14 @@ export interface DashboardStats {
   total: number;
   active: number;
   dueThisWeek: number;
+  pendingPayments: number;
 }
 
 export interface MemberFilters {
   query: string;
   status: "All" | MemberStatus;
   goal: "All Goals" | Goal;
-  payment: "All Payments" | PaymentStatus;
+  payment: "All Payments" | "Open Balance" | PaymentStatus;
   dueSoon: boolean;
   month: string;
   trainingType?: "All Training" | TrainingType;

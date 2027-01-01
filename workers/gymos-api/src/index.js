@@ -1,96 +1,44 @@
+import { renderReceiptPdf, validateReceiptDocument } from "../../../whatsapp-gateway/receipt-pdf.js";
+
 const EXPIRY_CRON = "30 18 * * *"; // 00:00 Asia/Kolkata, Cloudflare cron is UTC.
 const SMS_CRON = "30 3 * * *"; // 09:00 Asia/Kolkata, Cloudflare cron is UTC.
-const KEEP_ALIVE_CRON = "*/10 * * * *";
 const ONE_DAY_MS = 86_400_000;
 const TIME_ZONE = "Asia/Kolkata";
-
-const SMSGATE_BASE_URL = "https://api.sms-gate.app/3rdparty/v1";
-const SMS_DEFAULT_COUNTRY_CODE = "+91";
-const SMS_MAX_LENGTH = 320;
-const SMS_MIN_LENGTH = 12;
-const SMS_TTL_SECONDS = 86_400;
-const SMS_PRIORITY = 100;
-const SMS_FETCH_TIMEOUT_MS = 15_000;
-// Production hardening (January 2026): every send retries transient failures,
-// unknown outcomes are verified against SMSGate before any re-post (so a retry
-// can never double-send), and anything still unsent lands in the sms_logs
-// outbox for the automatic retry sweep.
-const SMS_SEND_MAX_ATTEMPTS = 3;
-const SMS_SEND_BACKOFF_BASE_MS = 800;
-const SMS_STATE_CHECK_TIMEOUT_MS = 8_000;
-const SMS_HEALTH_TIMEOUT_MS = 8_000;
-const OPENWA_SEND_TIMEOUT_MS = 20_000;
-const OPENWA_HEALTH_TIMEOUT_MS = 8_000;
-const APPSCRIPT_SEND_TIMEOUT_MS = 20_000;
-const APPSCRIPT_HEALTH_TIMEOUT_MS = 8_000;
-const NOTIFY_CHANNELS = new Set(["whatsapp", "sms", "email"]);
-const DEFAULT_CHANNEL_ORDER = ["sms", "email"];
-const SMS_BULK_PACING_MS = 400;
-const SMS_RETRY_SWEEP_MIN_INTERVAL_MS = 15 * 60 * 1000;
-const SMS_RETRY_SWEEP_BATCH = 50;
-const SMS_RETRY_MAX_ATTEMPTS = 8;
-const SMS_RETRY_DELAYS_MS = [
-  5 * 60 * 1000,
-  15 * 60 * 1000,
-  60 * 60 * 1000,
-  3 * 60 * 60 * 1000,
-  6 * 60 * 60 * 1000,
-  12 * 60 * 60 * 1000,
-  24 * 60 * 60 * 1000,
-];
-// Last-seen age bands for the gym phone (heuristic display only, never gates
-// sending: SMSGate queues with a 24h TTL when the phone is temporarily away).
-const PHONE_ONLINE_FRESH_MS = 10 * 60 * 1000;
-const PHONE_ONLINE_RECENT_MS = 2 * 60 * 60 * 1000;
-const SMS_LOG_KINDS = new Set(["manual", "reminder_3day", "reminder_dueday", "winback", "receipt", "test", "balance_overdue", "statement"]);
-const SMS_LOG_STATUSES = new Set(["queued", "sent", "delivered", "failed"]);
-// SMSGate message states (android-sms-gateway/server ProcessingState).
-// "Sent" = handed to the carrier, "Delivered" = confirmed on the handset.
-const SMSGATE_SUCCESS_STATES = new Set(["Processed", "Sent", "Delivered"]);
-const SMSGATE_DELIVERED_STATES = new Set(["Delivered"]);
-const SMSGATE_FAILED_STATES = new Set(["Failed", "Cancelled"]);
-const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
-const RATE_LIMIT_MAX_LOGIN = 10;
-const RATE_LIMIT_MAX_SMS_TEST = 30;
-const RATE_LIMIT_MAX_SMS_SETTINGS = 30;
-const RATE_LIMIT_MAX_SMS_SEND = 60;
-const REMINDER_WINDOW_START_DAYS = 1;
-const REMINDER_WINDOW_END_DAYS = 3;
-const WINBACK_MIN_DAYS = 15;
-const WINBACK_MAX_DAYS = 30;
+const DEVELOPER_INCIDENT_EMAIL = "digimartrix26@gmail.com";
+const REMINDER_CATCHUP_DAYS = 7;
 
 const GENDERS = new Set(["Male", "Female", "Other"]);
 const GOALS = new Set(["Weight Loss", "Weight Gain", "Muscle Gain", "General Fitness", "Other"]);
-const PLAN_TYPES = new Set(["1 Month", "3 Months", "6 Months", "1 Year", "Custom"]);
+const PLAN_TYPES = new Set(["1 Month", "2 Months", "3 Months", "6 Months", "1 Year", "Custom"]);
 const PAYMENT_STATUSES = new Set(["Paid", "Pending", "Partially Paid"]);
 const PAYMENT_METHODS = new Set(["Cash", "UPI", "Card", "Bank Transfer", "Other"]);
-const STATUS_VALUES = new Set(["Active", "Expired", "Suspended", "Deleted"]);
+const STATUS_VALUES = new Set(["Scheduled", "Active", "Expired", "Suspended", "Deleted"]);
 const TRAINING_TYPES = new Set(["Personal", "General", "Couple"]);
-const rateLimitStore = new Map();
+const ACCOUNT_ROLE_LIMITS = new Map([["developer", 1], ["trainer", 3]]);
 const logBuffer = [];
-// Negative cache for the sms_logs table probe (migration may be unapplied).
-let smsLogsProbe = { available: null, checkedAt: 0 };
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const FIXED_PLAN_MONTHS = new Map([
   ["1 Month", 1],
+  ["2 Months", 2],
   ["3 Months", 3],
   ["6 Months", 6],
   ["1 Year", 12],
 ]);
 
 class ApiError extends Error {
-  constructor(status, code, message) {
+  constructor(status, code, message, retryAfterSeconds) {
     super(message);
     this.status = status;
     this.code = code;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     try {
-      return await handleRequest(request, env);
+      return await handleRequest(request, env, ctx);
     } catch (error) {
       return errorResponse(request, env, error);
     }
@@ -101,7 +49,55 @@ export default {
   },
 };
 
-async function handleRequest(request, env) {
+export class RateLimitDurableObject {
+  constructor(ctx) {
+    this.ctx = ctx;
+  }
+
+  async fetch(request) {
+    if (request.method !== "POST" || new URL(request.url).pathname !== "/check") {
+      return new Response("Not found", { status: 404 });
+    }
+
+    let policy;
+    try {
+      policy = await request.json();
+    } catch {
+      return Response.json({ error: "Invalid rate-limit policy" }, { status: 400 });
+    }
+
+    const { windowMs, maxRequests } = policy ?? {};
+    if (!Number.isInteger(windowMs) || windowMs < 1_000 || windowMs > ONE_DAY_MS ||
+        !Number.isInteger(maxRequests) || maxRequests < 1 || maxRequests > 1_000) {
+      return Response.json({ error: "Invalid rate-limit policy" }, { status: 400 });
+    }
+
+    const now = Date.now();
+    const current = this.ctx.storage.kv.get("bucket");
+    if (!current || now >= current.resetAt) {
+      const next = { count: 1, resetAt: now + windowMs };
+      this.ctx.storage.kv.put("bucket", next);
+      await this.ctx.storage.setAlarm(next.resetAt);
+      return Response.json({ allowed: true, remaining: maxRequests - 1 });
+    }
+
+    if (current.count >= maxRequests) {
+      return Response.json({
+        allowed: false,
+        retryAfterSeconds: Math.max(1, Math.ceil((current.resetAt - now) / 1_000)),
+      });
+    }
+
+    this.ctx.storage.kv.put("bucket", { ...current, count: current.count + 1 });
+    return Response.json({ allowed: true, remaining: maxRequests - current.count - 1 });
+  }
+
+  alarm() {
+    this.ctx.storage.kv.delete("bucket");
+  }
+}
+
+async function handleRequest(request, env, ctx) {
   const url = new URL(request.url);
   const method = request.method.toUpperCase();
 
@@ -109,8 +105,12 @@ async function handleRequest(request, env) {
     return new Response(null, { status: 204, headers: corsHeaders(request, env) });
   }
 
+  if ((url.pathname === "/health" || url.pathname === "/api/health") && method === "HEAD") {
+    return new Response(null, { status: 200, headers: corsHeaders(request, env) });
+  }
+
   if ((url.pathname === "/health" || url.pathname === "/api/health") && method === "GET") {
-    // Liveness only: no database work on the unauthenticated path.
+    await keepSupabaseAlive(env);
     return jsonResponse(request, env, {
       status: "ok",
       timestamp: new Date().toISOString(),
@@ -121,16 +121,232 @@ async function handleRequest(request, env) {
 
   const path = normalizeApiPath(url.pathname);
 
+  // Private VPS-to-Worker webhook. This must be checked before trainer auth.
+  if (path === "/internal/whatsapp/payment-claim" && method === "POST") {
+    const bearer = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? "";
+    if (!constantTimeSecretMatches(bearer, env.WHATSAPP_GATEWAY_TOKEN ?? "")) {
+      throw new ApiError(401, "UNAUTHORIZED", "Invalid gateway credentials");
+    }
+    const body = await parseJsonBodyLimited(request, 4_096);
+    const data = await receiveIncomingPaymentClaim(env, body, ctx);
+    return jsonResponse(request, env, { success: true, data }, 202);
+  }
+
   if (path === "/auth/login" && method === "POST") {
-    await applyRateLimit(request, env, "login", RATE_LIMIT_WINDOW_MS, RATE_LIMIT_MAX_LOGIN);
+    await applyRateLimit(request, env, "login", 15 * 60 * 1000, 10);
     const body = await parseJsonBody(request);
     return jsonResponse(request, env, { success: true, data: await loginTrainer(env, body) });
   }
 
   const authUser = await authenticateTrainer(request, env);
 
+  if (path === "/trainer/data-export" && method === "GET") {
+    assertTrainerWorkspace(authUser);
+    if (!authUser.workspaceLinked) throw new ApiError(403, "WORKSPACE_REQUIRED", "Join the shared gym first.");
+    const data = await supabaseJson(env, "/rpc/prepare_gym_export", { method: "POST", body: JSON.stringify({p_owner: workspaceOwnerId(authUser)}) });
+    return jsonResponse(request, env, {success:true,data});
+  }
+  if (path === "/trainer/data-restore" && method === "POST") {
+    assertTrainerWorkspace(authUser);
+    if (!authUser.workspaceLinked) throw new ApiError(403, "WORKSPACE_REQUIRED", "Join the shared gym first.");
+    await applyRateLimit(request, env, `gym-restore:${authUser.id}`, 60_000, 3);
+    const input = await parseJsonBodyLimited(request, 5_000_000);
+    if (input.confirmation !== "RESTORE GYM DATA" || !input.data || typeof input.data !== "object" || Array.isArray(input.data))
+      throw new ApiError(400, "INVALID_BACKUP", "Choose a gym backup and confirm the restore.");
+    const result = await supabaseJson(env, "/rpc/restore_gym_core", { method: "POST",
+      body: JSON.stringify({ p_owner: workspaceOwnerId(authUser), p_data: input.data }) });
+    return jsonResponse(request, env, { success: true, data: result });
+  }
+  if (path === "/trainer/data-reset" && method === "POST") {
+    assertTrainerWorkspace(authUser);
+    if (!authUser.workspaceLinked) throw new ApiError(403, "WORKSPACE_REQUIRED", "Join the shared gym first.");
+    const input = await parseJsonBodyLimited(request, 1024);
+    if (input.confirmation !== "DELETE GYM DATA" || !/^[a-f0-9]{64}$/.test(input.digest ?? "")) throw new ApiError(400,"EXPORT_REQUIRED","Export your gym data and type DELETE GYM DATA first.");
+    await supabaseJson(env,"/rpc/reset_gym_data",{method:"POST",body:JSON.stringify({p_owner:workspaceOwnerId(authUser),p_digest:input.digest})});
+    return jsonResponse(request,env,{success:true,data:{reset:true}});
+  }
+
   if (path === "/auth/me" && method === "GET") {
     return jsonResponse(request, env, { success: true, data: { trainer: trainerFromUser(authUser) } });
+  }
+
+  if (path === "/auth/logout" && method === "POST") {
+    return jsonResponse(request, env, { success: true, data: { message: "Logged out" } });
+  }
+
+  if (path === "/trainer/smsgate" && (method === "GET" || method === "PUT" || method === "DELETE")) {
+    assertTrainerWorkspace(authUser);
+    if (!authUser.workspaceLinked) throw new ApiError(403, "WORKSPACE_REQUIRED", "Join the shared gym first.");
+    const owner = workspaceOwnerId(authUser);
+    if (method !== "GET") {
+      await applyRateLimit(request, env, `workspace-smsgate:${authUser.id}`, 60_000, 10);
+      if (method === "DELETE") {
+        await supabaseJson(env, `/gym_smsgate_settings?workspace_owner_user_id=eq.${encodeURIComponent(owner)}`, { method: "DELETE" });
+      } else {
+        const input = await parseJsonBodyLimited(request, 2048);
+        const username = requiredString(input.username, "SMSGate username");
+        const password = requiredString(input.password, "SMSGate password");
+        const deviceId = requiredString(input.deviceId, "SMSGate device ID");
+        if ([username, password, deviceId].some(value => value.length > 256) || username.includes(":"))
+          throw new ApiError(400, "INVALID_SMSGATE_SETTINGS", "Invalid SMSGate credentials.");
+        const encrypted = await encryptSmsGate(env, { username, password, deviceId }, owner);
+        await supabaseJson(env, "/gym_smsgate_settings?on_conflict=workspace_owner_user_id", {
+          method: "POST", headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
+          body: JSON.stringify({ workspace_owner_user_id: owner, encrypted_credentials: encrypted, updated_at: new Date().toISOString() }),
+        });
+      }
+    }
+    const rows = await supabaseJson(env, `/gym_smsgate_settings?select=workspace_owner_user_id&workspace_owner_user_id=eq.${encodeURIComponent(owner)}&limit=1`);
+    return jsonResponse(request, env, { success: true, data: { configured: Boolean(rows?.length) } });
+  }
+
+  if (path === "/trainer/workspace-settings" && (method === "GET" || method === "PUT")) {
+    assertTrainerWorkspace(authUser);
+    if (method === "PUT") {
+      if (!authUser.workspaceLinked) throw new ApiError(403, "SHARED_TRAINER_ACCESS_REQUIRED", "This account must join the shared gym before changing its settings.");
+      const input = await parseJsonBodyLimited(request, 1024);
+      const channel = input?.channel;
+      if ((channel !== "sms" && channel !== "whatsapp") || typeof input?.paused !== "boolean") {
+        throw new ApiError(400, "INVALID_GYM_REMINDER_SETTING", "Choose a reminder channel and whether to pause it.");
+      }
+      const provider = getNotificationStatusSummary(await getSystemSettings(env), env);
+      if (channel === "sms" && await workspaceSmsGate(env, workspaceOwnerId(authUser))) provider.smsConfigured = true;
+      if (!input.paused && !gymReminderProviderReady(provider, channel)) {
+        throw new ApiError(409, "REMINDER_PROVIDER_PAUSED", "The developer must enable and configure this channel before the gym can resume reminders.");
+      }
+      await supabaseJson(env, "/rpc/set_gym_reminder_pause", { method: "POST", body: JSON.stringify({
+        p_actor: authUser.id, p_owner: workspaceOwnerId(authUser), p_channel: channel, p_paused: input.paused,
+      }) });
+    }
+    return jsonResponse(request, env, { success: true, data: await getTrainerWorkspaceSettings(env, authUser) });
+  }
+
+  if (path === "/trainer-followups/whatsapp" && (method === "GET" || method === "POST")) {
+    assertTrainerWorkspace(authUser);
+    if (method === "POST") await applyRateLimit(request, env, `trainer-followups:${authUser.id}`, 60_000, 12);
+    const result = await configureTrainerFollowups(env, authUser,
+      method === "GET" ? { action: "read" } : await parseJsonBodyLimited(request, 1_024), ctx);
+    return jsonResponse(request, env, { success: true, data: result });
+  }
+
+  if (path === "/owner-reports/settings" && method === "GET") {
+    assertTrainerWorkspace(authUser);
+    return jsonResponse(request, env, { success: true, data: await getOwnerReportSettings(env, authUser) });
+  }
+
+  if (path === "/owner-reports/settings" && method === "PUT") {
+    assertTrainerWorkspace(authUser);
+    const input = validateOwnerReportSettings(await parseJsonBody(request));
+    const ownerUserId = workspaceOwnerId(authUser);
+    const existingSettings = await supabaseJson(env, `/gym_owner_report_settings?select=monthly_report_enabled,next_report_period_start&workspace_owner_user_id=eq.${encodeURIComponent(ownerUserId)}&limit=1`);
+    const existingRow = existingSettings?.[0] ?? null;
+    const nextReportPeriodStart = input.monthlyReportEnabled
+      ? existingRow?.monthly_report_enabled && existingRow.next_report_period_start
+        ? existingRow.next_report_period_start
+        : currentMonthStartInIndia()
+      : existingRow?.next_report_period_start ?? null;
+    await supabaseJson(env, "/gym_owner_report_settings?on_conflict=workspace_owner_user_id", {
+      method: "POST",
+      headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
+      body: JSON.stringify({
+        workspace_owner_user_id: ownerUserId,
+        monthly_report_enabled: input.monthlyReportEnabled,
+        email_enabled: false,
+        whatsapp_enabled: true,
+        whatsapp_recipient: null,
+        next_report_period_start: nextReportPeriodStart,
+        updated_by_user_id: authUser.id,
+      }),
+    });
+    return jsonResponse(request, env, { success: true, data: await getOwnerReportSettings(env, authUser) });
+  }
+
+  if (path === "/whatsapp-gateway/status" && method === "GET") {
+    const canManageGateway = authUser.workspaceLinked || roleFromUser(authUser) === "developer";
+    const settings = await getSystemSettings(env);
+    const notificationSummary = getNotificationStatusSummary(settings, env);
+    const waGatewayUrl = resolveWaGatewayUrl(settings, env);
+    if (!waGatewayUrl) {
+      return jsonResponse(request, env, {
+        success: true,
+        data: {
+          success: false,
+          status: "unconfigured",
+          gatewayUrl: "",
+          canManageGateway,
+          ...notificationSummary,
+          error: "WhatsApp gateway URL is not configured. Save the gateway URL in Developer Settings.",
+        },
+      });
+    }
+    try {
+      const waGatewayToken = resolveWaGatewayToken(settings, env);
+      const response = await fetch(`${waGatewayUrl}/status`, {
+        headers: waGatewayToken ? { Authorization: `Bearer ${waGatewayToken}` } : {},
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!response.ok) throw new Error(`GATEWAY_STATUS_HTTP_${response.status}`);
+      const data = await safeJson(response);
+      let qrImage;
+      const includeQr = url.searchParams.get("includeQr") !== "false";
+      if (canManageGateway && includeQr && response.ok && data?.qrReady === true && waGatewayToken) {
+        const qrResponse = await fetch(`${waGatewayUrl}/qr`, {
+          headers: { Authorization: `Bearer ${waGatewayToken}` },
+          signal: AbortSignal.timeout(10_000),
+        });
+        const qrPayload = await safeJson(qrResponse);
+        if (qrResponse.ok && typeof qrPayload?.qrImage === "string") qrImage = qrPayload.qrImage;
+      }
+      return jsonResponse(request, env, {
+        success: true,
+        data: { ...data, qrImage, gatewayUrl: canManageGateway ? waGatewayUrl : "", canManageGateway, ...notificationSummary },
+      });
+    } catch (err) {
+      return jsonResponse(request, env, {
+        success: true,
+        data: {
+          success: false,
+          status: "unavailable",
+          gatewayUrl: canManageGateway ? waGatewayUrl : "",
+          canManageGateway,
+          ...notificationSummary,
+          error: "Unable to reach WhatsApp gateway service. Make sure it is running."
+        }
+      });
+    }
+  }
+
+  if (path === "/whatsapp-gateway/reset" && method === "POST") {
+    if (!authUser.workspaceLinked && roleFromUser(authUser) !== "developer") {
+      throw new ApiError(403, "SHARED_TRAINER_ACCESS_REQUIRED", "Only a linked trainer or the developer can disconnect the gym phone.");
+    }
+    await applyRateLimit(request, env, `gateway-reset:${authUser.id}`, 60_000, 2);
+    const settings = await getSystemSettings(env);
+    const waGatewayUrl = resolveWaGatewayUrl(settings, env);
+    const waGatewayToken = resolveWaGatewayToken(settings, env);
+    if (!waGatewayUrl) {
+      throw new ApiError(503, "WHATSAPP_GATEWAY_NOT_CONFIGURED", "Configure your VPS WhatsApp gateway URL before resetting WhatsApp.");
+    }
+    if (!waGatewayToken) {
+      throw new ApiError(503, "WHATSAPP_GATEWAY_NOT_CONFIGURED", "Set a private gateway token before resetting WhatsApp.");
+    }
+    try {
+      const response = await fetch(`${waGatewayUrl}/reset`, {
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${waGatewayToken}`
+        },
+        signal: AbortSignal.timeout(10_000),
+      });
+      const data = await safeJson(response);
+      if (!response.ok || data?.success !== true) {
+        throw new ApiError(response.status || 502, "WHATSAPP_GATEWAY_RESET_FAILED", data?.error ?? "WhatsApp gateway could not be reset.");
+      }
+      return jsonResponse(request, env, { success: true, data });
+    } catch (err) {
+      if (err instanceof ApiError) throw err;
+      return jsonResponse(request, env, { success: false, error: "Unable to reach WhatsApp gateway service to disconnect." }, 502);
+    }
   }
 
   if (path === "/developer/diagnostics" && method === "GET") {
@@ -138,34 +354,37 @@ async function handleRequest(request, env) {
     return jsonResponse(request, env, { success: true, data: await developerDiagnostics(env) });
   }
 
+  if (path === "/gateway-health" && method === "GET") {
+    const rows = await supabaseJson(env, "/gateway_health_state?select=status,checked_at,last_connected_at,failure_count,incident_started_at&id=eq.1&limit=1");
+    return jsonResponse(request, env, { success: true, data: rows?.[0] ?? null });
+  }
+
   if (path === "/developer/settings" && method === "POST") {
     assertDeveloper(authUser);
-    const rawBody = await parseJsonBody(request);
-    await assertSmsCredsWhenEnabling(env, rawBody);
-    const body = validateSmsSettingsInput(rawBody);
-    if (body.smsgate_password) {
-      body.smsgate_password = await encryptStoredSecret(env, body.smsgate_password);
-    } else if (body.smsgate_password !== undefined) {
-      delete body.smsgate_password;
-    }
-    const saved = await saveSystemSettings(env, body);
-    if (saved === 0) {
-      throw new ApiError(400, "INVALID_INPUT", "No known settings keys were provided");
-    }
+    const body = await parseJsonBody(request);
+    await saveSystemSettings(env, body);
     return jsonResponse(request, env, { success: true, data: { message: "Settings saved successfully" } });
   }
 
   if (path === "/developer/test-notification" && method === "POST") {
     assertDeveloper(authUser);
-    await applyRateLimit(request, env, "sms-test", RATE_LIMIT_WINDOW_MS, RATE_LIMIT_MAX_SMS_TEST);
+    await applyRateLimit(request, env, "developer-notification", 15 * 60 * 1000, 5);
     const body = await parseJsonBody(request);
+    const type = requiredString(body.type, "notification type");
     const phone = requiredString(body.phone, "phone number");
     const message = requiredString(body.message, "test message");
-    assertTestMessage(message, SMS_MAX_LENGTH);
 
-    const result = await dispatchSms(env, { phone, message, kind: "test", clientRequestId: optionalClientRequestId(body.clientRequestId ?? body.client_request_id) });
-    logInfo("developer_test_notification", { phone: maskPhone(phone), requestId: result.requestId, status: result.status });
-    return jsonResponse(request, env, { success: true, data: { requestId: result.requestId, status: result.status } });
+    let requestId;
+    if (type === "sms") {
+      requestId = await sendSms(env, phone, message);
+    } else if (type === "whatsapp") {
+      requestId = await sendWhatsApp(env, phone, message);
+    } else {
+      throw new ApiError(400, "INVALID_NOTIFICATION_TYPE", "Notification type must be sms or whatsapp");
+    }
+
+    logInfo("developer_test_notification", { type, phone, requestId });
+    return jsonResponse(request, env, { success: true, data: { requestId } });
   }
 
   if (path === "/developer/logs" && method === "GET") {
@@ -196,35 +415,22 @@ async function handleRequest(request, env) {
 
   if (path === "/developer/fix" && method === "POST") {
     assertDeveloper(authUser);
-    await applyRateLimit(request, env, "dev-fix", RATE_LIMIT_WINDOW_MS, 10);
     const body = await parseJsonBody(request);
     return jsonResponse(request, env, { success: true, data: await runDeveloperFix(env, body) });
   }
 
-  // Team self-service for trainers (developers use /developer/accounts).
-  // Trainers see trainer accounts only, create trainer role only, edit
-  // name/password only, and can never touch developer accounts or roles.
-  if (path === "/team/accounts" && method === "GET") {
-    return jsonResponse(request, env, { success: true, data: await listTeamAccounts(env, authUser) });
+  if (path === "/developer/orphans" && method === "GET") {
+    assertDeveloper(authUser);
+    return jsonResponse(request, env, { success: true, data: await listUnassignedMembers(env) });
   }
 
-  if (path === "/team/accounts" && method === "POST") {
-    await applyRateLimit(request, env, "accounts", RATE_LIMIT_WINDOW_MS, 20);
-    return jsonResponse(request, env, { success: true, data: await createTeamAccount(env, await parseJsonBody(request), authUser) }, 201);
-  }
-
-  const teamAccountMatch = path.match(/^\/team\/accounts\/([^/]+)$/);
-  if (teamAccountMatch) {
-    const accountId = assertUuid(teamAccountMatch[1], "account id");
-    if (method === "PATCH") {
-      await applyRateLimit(request, env, "accounts", RATE_LIMIT_WINDOW_MS, 20);
-      return jsonResponse(request, env, { success: true, data: await updateTeamAccount(env, accountId, await parseJsonBody(request), authUser) });
-    }
-    if (method === "DELETE") {
-      await applyRateLimit(request, env, "accounts", RATE_LIMIT_WINDOW_MS, 20);
-      await deleteTeamAccount(env, accountId, authUser);
-      return jsonResponse(request, env, { success: true, data: { message: "Account removed" } });
-    }
+  const orphanAssignMatch = path.match(/^\/developer\/orphans\/([^/]+)\/assign$/);
+  if (orphanAssignMatch && method === "POST") {
+    assertDeveloper(authUser);
+    const memberId = assertUuid(orphanAssignMatch[1], "member id");
+    const body = await parseJsonBody(request);
+    const targetUserId = assertUuid(body.targetUserId, "target trainer id");
+    return jsonResponse(request, env, { success: true, data: await assignOrphanMember(env, memberId, targetUserId) });
   }
 
   if (path === "/developer/accounts" && method === "GET") {
@@ -234,129 +440,74 @@ async function handleRequest(request, env) {
 
   if (path === "/developer/accounts" && method === "POST") {
     assertDeveloper(authUser);
-    await applyRateLimit(request, env, "accounts", RATE_LIMIT_WINDOW_MS, 20);
     return jsonResponse(request, env, { success: true, data: await createTrainerAccount(env, await parseJsonBody(request), authUser) }, 201);
   }
 
-  const accountMatch = path.match(/^\/developer\/accounts\/([^/]+)$/);
+  if (path === "/developer/workspace" && method === "GET") {
+    assertDeveloper(authUser);
+    return jsonResponse(request, env, { success: true, data: await getTrainerWorkspace(env) });
+  }
+
+  if (path === "/developer/workspace/link" && method === "POST") {
+    assertDeveloper(authUser);
+    const body = await parseJsonBody(request);
+    const primaryOwnerUserId = assertUuid(body.primaryOwnerUserId, "primary owner account id");
+    const secondaryOwnerUserId = assertUuid(body.secondaryOwnerUserId, "second owner account id");
+    const linked = await linkTrainerWorkspace(env, primaryOwnerUserId, secondaryOwnerUserId);
+    return jsonResponse(request, env, { success: true, data: linked });
+  }
+
+  const accountMatch = path.match(/^\/developer\/accounts\/([^/]+)(?:\/([^/]+))?$/);
   if (accountMatch) {
     assertDeveloper(authUser);
     const accountId = assertUuid(accountMatch[1], "account id");
-    if (method === "PATCH") {
+    const accountAction = accountMatch[2];
+    if (accountAction === "transfer" && method === "POST") {
+      const body = await parseJsonBody(request);
+      const targetUserId = assertUuid(body.targetUserId, "target account id");
+      return jsonResponse(request, env, { success: true, data: await transferTrainerWorkspace(env, accountId, targetUserId) });
+    }
+    if (!accountAction && method === "PATCH") {
       return jsonResponse(request, env, { success: true, data: await updateTrainerAccount(env, accountId, await parseJsonBody(request), authUser) });
     }
-    if (method === "DELETE") {
+    if (!accountAction && method === "DELETE") {
       await deleteTrainerAccount(env, accountId, authUser);
       return jsonResponse(request, env, { success: true, data: { message: "Account deleted" } });
     }
   }
 
-  // SMS setup endpoints: shared by trainers and developers (placed before the
-  // trainer-workspace gate so both roles can configure the gym phone).
-  if (path === "/sms/status" && method === "GET") {
-    const includeSecrets = roleFromUser(authUser) === "developer";
-    return jsonResponse(request, env, { success: true, data: await smsStatus(env, includeSecrets) });
-  }
-
-  // Credential keys are developer-only: trainers may flip the on/off
-  // switches and the reminder pause, nothing that connects an account.
-  const DEVELOPER_SETTING_KEYS = new Set([
-    "smsgate_username", "smsgate_password", "smsgate_device_id", "smsgate_sim_number",
-    "wa_base_url", "wa_api_key", "wa_session_id",
-    "appscript_url", "appscript_secret", "notify_channel_order",
-  ]);
-
-  if (path === "/sms/settings" && method === "POST") {
-    await applyRateLimit(request, env, "sms-settings", RATE_LIMIT_WINDOW_MS, RATE_LIMIT_MAX_SMS_SETTINGS);
-    const rawBody = await parseJsonBody(request);
-    await assertSmsCredsWhenEnabling(env, rawBody);
-    if (roleFromUser(authUser) !== "developer") {
-      const attempted = rawBody && typeof rawBody === "object"
-        ? Object.keys(rawBody).filter((key) => DEVELOPER_SETTING_KEYS.has(key) && String(rawBody[key] ?? "").trim() !== "")
-        : [];
-      if (attempted.length > 0) {
-        throw new ApiError(403, "DEVELOPER_ONLY", "Only a developer can change connection settings");
-      }
-    }
-    const body = validateSmsSettingsInput(rawBody);
-    if (body.smsgate_password) {
-      body.smsgate_password = await encryptStoredSecret(env, body.smsgate_password);
-    } else if (body.smsgate_password !== undefined) {
-      // Blank password means "keep the saved one", never wipe it.
-      delete body.smsgate_password;
-    }
-    for (const key of ["wa_api_key", "appscript_secret"]) {
-      if (body[key]) {
-        body[key] = await encryptStoredSecret(env, body[key]);
-      } else if (body[key] !== undefined) {
-        delete body[key];
-      }
-    }
-    const saved = await saveSystemSettings(env, body);
-    if (saved === 0) {
-      throw new ApiError(400, "INVALID_INPUT", "No known settings keys were provided");
-    }
-    logInfo("sms_settings_saved", { by: authUser.email });
-    return jsonResponse(request, env, { success: true, data: { message: "SMS settings saved successfully" } });
-  }
-
-  if (path === "/sms/test" && method === "POST") {
-    await applyRateLimit(request, env, "sms-test", RATE_LIMIT_WINDOW_MS, RATE_LIMIT_MAX_SMS_TEST);
-    const body = await parseJsonBody(request);
-    const phone = requiredString(body.phone, "phone number");
-    const message = requiredString(body.message, "test message");
-    assertTestMessage(message, SMS_MAX_LENGTH);
-    const result = await dispatchSms(env, { phone, message, kind: "test", clientRequestId: optionalClientRequestId(body.clientRequestId ?? body.client_request_id) });
-    logInfo("sms_test_sent", { phone: maskPhone(phone), requestId: result.requestId, status: result.status });
-    return jsonResponse(request, env, { success: true, data: { requestId: result.requestId, status: result.status } });
-  }
-
-  if (path === "/sms/health" && method === "GET") {
-    await applyRateLimit(request, env, "sms-health", RATE_LIMIT_WINDOW_MS, 30);
-    return jsonResponse(request, env, { success: true, data: await smsHealth(env) });
-  }
-
-  if (path === "/sms/logs" && method === "GET") {
-    const status = url.searchParams.get("status");
-    const limit = Math.min(numberParam(url.searchParams.get("limit")) ?? 20, 100);
-    const offset = numberParam(url.searchParams.get("offset")) ?? 0;
-    if (status && status !== "all" && !SMS_LOG_STATUSES.has(status)) {
-      throw new ApiError(400, "INVALID_INPUT", "status filter is invalid");
-    }
-    return jsonResponse(request, env, { success: true, data: await listSmsLogs(env, { status, limit, offset }) });
-  }
-
-  if (path === "/sms/retry" && method === "POST") {
-    await applyRateLimit(request, env, "sms-retry", RATE_LIMIT_WINDOW_MS, 30);
-    const body = await parseJsonBody(request);
-    const logId = assertUuid(body.logId ?? body.log_id, "log id");
-    return jsonResponse(request, env, { success: true, data: await retrySmsLog(env, logId) });
-  }
-
-  // Full gym reset. Open to trainers by explicit owner request: the RPC is
-  // scoped to the caller's own workspace (no cross-workspace wipe), plus
-  // ERASE ALL + backup checkbox + 3-taps-per-window rate limiting.
-  if (path === "/admin/wipe-all" && method === "POST") {
-    await applyRateLimit(request, env, "admin-wipe", RATE_LIMIT_WINDOW_MS, 3);
-    const body = await parseJsonBody(request);
-    if (body.confirm !== "ERASE ALL") {
-      throw new ApiError(400, "INVALID_CONFIRM", "Type ERASE ALL to confirm wiping all gym data");
-    }
-    return jsonResponse(request, env, { success: true, data: await wipeAllGymData(env, authUser) });
-  }
-
   assertTrainerWorkspace(authUser);
 
+  if (path === "/gym-closures" && method === "GET") {
+    return jsonResponse(request, env, { success: true, data: await listGymClosures(env, authUser) });
+  }
+
+  if (path === "/gym-closures" && method === "POST") {
+    const body = validateGymClosureInput(await parseJsonBody(request));
+    return jsonResponse(request, env, { success: true, data: await createGymClosure(env, authUser, body) }, 201);
+  }
+
+  const gymClosureMatch = path.match(/^\/gym-closures\/([^/]+)$/);
+  if (gymClosureMatch && method === "DELETE") {
+    const closureId = assertUuid(gymClosureMatch[1], "gym closure id");
+    await deleteGymClosure(env, authUser, closureId);
+    return jsonResponse(request, env, { success: true, data: { message: "Closure removed" } });
+  }
+
   if (path === "/members/payments/all" && method === "GET") {
-    return jsonResponse(request, env, { success: true, data: await listAllPaymentReceipts(env, authUser, url.searchParams) });
+    return jsonResponse(request, env, { success: true, data: await listAllPaymentReceipts(env, authUser) });
   }
 
   if (path === "/members/renewals/all" && method === "GET") {
-    return jsonResponse(request, env, { success: true, data: await listAllRenewalHistory(env, authUser, url.searchParams) });
+    return jsonResponse(request, env, { success: true, data: await listAllRenewalHistory(env, authUser) });
   }
 
   if (path === "/attendance" && method === "GET") {
-    return jsonResponse(request, env, { success: true, data: await listAllAttendance(env, authUser, url.searchParams) });
+    return jsonResponse(request, env, { success: true, data: await listAllAttendance(env, authUser) });
+  }
+
+  if (path === "/attendance/latest" && method === "GET") {
+    return jsonResponse(request, env, { success: true, data: await listLatestAttendance(env, authUser) });
   }
 
   if (path === "/members" && method === "GET") {
@@ -364,39 +515,19 @@ async function handleRequest(request, env) {
   }
 
   if (path === "/members" && method === "POST") {
-    await applyRateLimit(request, env, "members-write", RATE_LIMIT_WINDOW_MS, 30);
     const body = validateMemberInput(await parseJsonBody(request));
-    const { member } = await createMember(env, authUser, body);
+    const signupId = request.headers.get("Idempotency-Key") ?? crypto.randomUUID();
+    const member = await createMember(env, authUser, body, assertUuid(signupId, "signup request key"));
+    schedulePaymentReceiptDispatch(ctx, env);
     return jsonResponse(request, env, { success: true, data: member }, 201);
   }
 
-  if (path === "/members/batch" && method === "POST") {
-    await applyRateLimit(request, env, "members-write", RATE_LIMIT_WINDOW_MS, 30);
-    const body = await parseJsonBody(request);
-    const inputs = body?.members;
-    if (!Array.isArray(inputs) || inputs.length < 1 || inputs.length > 2) {
-      throw new ApiError(400, "INVALID_BATCH", "Provide 1 to 2 members to create together");
-    }
-    const validated = inputs.map(validateMemberInput);
-    const created = [];
-    try {
-      for (const input of validated) {
-        created.push(await createMember(env, authUser, input));
-      }
-    } catch (error) {
-      // Roll back only rows created by THIS call: replayed rows from an
-      // earlier attempt must survive.
-      for (const entry of created) {
-        if (!entry.isNew) continue;
-        try {
-          await supabaseJson(env, `/members?id=eq.${encodeURIComponent(entry.member.id)}`, { method: "DELETE" });
-        } catch {
-          // Best-effort rollback; the original error is what matters.
-        }
-      }
-      throw error;
-    }
-    return jsonResponse(request, env, { success: true, data: created.map((entry) => entry.member) }, 201);
+  if (path === "/members/bulk" && method === "POST") {
+    const body = validateMemberBatchInput(await parseJsonBody(request));
+    const signupId = request.headers.get("Idempotency-Key") ?? crypto.randomUUID();
+    const members = await createMembers(env, authUser, body, assertUuid(signupId, "signup request key"));
+    schedulePaymentReceiptDispatch(ctx, env);
+    return jsonResponse(request, env, { success: true, data: members }, 201);
   }
 
   const memberMatch = path.match(/^\/members\/([^/]+)(?:\/([^/]+))?$/);
@@ -409,29 +540,22 @@ async function handleRequest(request, env) {
     }
 
     if (!action && method === "PUT") {
-      await applyRateLimit(request, env, "members-write", RATE_LIMIT_WINDOW_MS, 30);
-      const body = validateMemberInput(await parseJsonBody(request));
+      const body = validateMemberUpdateInput(await parseJsonBody(request));
       return jsonResponse(request, env, { success: true, data: await updateMember(env, authUser, memberId, body) });
     }
 
     if (!action && method === "DELETE") {
-      await applyRateLimit(request, env, "members-write", RATE_LIMIT_WINDOW_MS, 30);
       return jsonResponse(request, env, { success: true, data: await deleteMember(env, authUser, memberId) });
     }
 
     if (action === "suspend" && method === "PATCH") {
-      await applyRateLimit(request, env, "members-write", RATE_LIMIT_WINDOW_MS, 30);
       return jsonResponse(request, env, { success: true, data: await suspendMember(env, authUser, memberId) });
     }
 
-    if (action === "restore" && method === "PATCH") {
-      await applyRateLimit(request, env, "members-write", RATE_LIMIT_WINDOW_MS, 30);
-      return jsonResponse(request, env, { success: true, data: await restoreMember(env, authUser, memberId) });
-    }
-
-    if (action === "purge" && method === "POST") {
-      await applyRateLimit(request, env, "members", RATE_LIMIT_WINDOW_MS, 30);
-      return jsonResponse(request, env, { success: true, data: await purgeMember(env, authUser, memberId) });
+    if (action === "payment" && method === "PATCH") {
+      const body = await parseJsonBody(request);
+      const paymentStatus = assertEnum(body.paymentStatus ?? body.payment_status, PAYMENT_STATUSES, "payment status");
+      return jsonResponse(request, env, { success: true, data: await updatePayment(env, authUser, memberId, paymentStatus) });
     }
 
     if (action === "payments" && method === "GET") {
@@ -442,43 +566,36 @@ async function handleRequest(request, env) {
       return jsonResponse(request, env, { success: true, data: await listRenewalHistory(env, authUser, memberId) });
     }
 
-    if (action === "payments" && method === "POST") {
-      await applyRateLimit(request, env, "payments", RATE_LIMIT_WINDOW_MS, 60);
-      const body = validatePaymentReceiptInput(await parseJsonBody(request));
-      return jsonResponse(request, env, { success: true, data: await createPaymentReceipt(env, authUser, memberId, body) }, 201);
+    if (action === "messages" && method === "GET") {
+      return jsonResponse(request, env, { success: true, data: await getMemberNotificationHistory(env, authUser, memberId) });
     }
 
-    if (action === "receipt" && method === "DELETE") {
-      await applyRateLimit(request, env, "members-write", RATE_LIMIT_WINDOW_MS, 30);
-      const body = await parseJsonBody(request);
-      const receiptId = assertUuid(body.receiptId ?? body.receipt_id, "receipt id");
-      return jsonResponse(request, env, { success: true, data: await deletePaymentReceipt(env, authUser, memberId, receiptId) });
+    if (action === "payments" && method === "POST") {
+      const body = validatePaymentReceiptInput(await parseJsonBody(request));
+      const payment = await createPaymentReceipt(env, authUser, memberId, body);
+      schedulePaymentReceiptDispatch(ctx, env);
+      return jsonResponse(request, env, { success: true, data: payment }, 201);
     }
 
     if (action === "renew" && method === "PATCH") {
-      await applyRateLimit(request, env, "renew", RATE_LIMIT_WINDOW_MS, 30);
       const body = validateRenewInput(await parseJsonBody(request));
+      const member = await renewMember(
+        env,
+        authUser,
+        memberId,
+        body.membershipStart,
+        body.membershipDue,
+        body.feesAmount,
+        body.planType,
+        body.paymentStatus,
+        body.partialPaidAmount,
+        body.paymentMethod,
+        body.idempotencyKey,
+      );
+      schedulePaymentReceiptDispatch(ctx, env);
       return jsonResponse(request, env, {
         success: true,
-        data: await renewMember(env, authUser, memberId, body.membershipStart, body.membershipDue, body.feesAmount, body.planType, body.paymentStatus, body.collectedAmount, body.method, body.clientRequestId ?? null),
-      });
-    }
-
-    if (action === "resend-receipt" && method === "POST") {
-      await applyRateLimit(request, env, "resend", RATE_LIMIT_WINDOW_MS, 30);
-      const body = validateResendInput(await parseJsonBody(request));
-      return jsonResponse(request, env, {
-        success: true,
-        data: await resendReceipt(env, authUser, memberId, body.receiptId, body.channel),
-      });
-    }
-
-    if (action === "statement" && method === "POST") {
-      await applyRateLimit(request, env, "statement", RATE_LIMIT_WINDOW_MS, 30);
-      const body = validateStatementInput(await parseJsonBody(request));
-      return jsonResponse(request, env, {
-        success: true,
-        data: await sendStatement(env, authUser, memberId, body.channel, body.dryRun),
+        data: member,
       });
     }
   }
@@ -491,59 +608,207 @@ async function handleRequest(request, env) {
   }
 
   if (path === "/attendance" && method === "POST") {
-    await applyRateLimit(request, env, "members-write", RATE_LIMIT_WINDOW_MS, 30);
     const body = validateAttendanceInput(await parseJsonBody(request));
     return jsonResponse(request, env, { success: true, data: await createAttendance(env, authUser, body.memberId, body.visitDate, body.weightKg) }, 201);
   }
 
-  const attendanceDeleteMatch = path.match(/^\/attendance\/entry\/([^/]+)$/);
+  const attendanceDeleteMatch = path.match(/^\/attendance\/([^/]+)$/);
   if (attendanceDeleteMatch && method === "DELETE") {
-    await applyRateLimit(request, env, "members-write", RATE_LIMIT_WINDOW_MS, 30);
     const attendanceId = assertUuid(attendanceDeleteMatch[1], "attendance id");
     await deleteAttendance(env, authUser, attendanceId);
     return jsonResponse(request, env, { success: true, data: { message: "Deleted" } });
   }
 
-  if (path === "/notify/test" && method === "POST") {
-    await applyRateLimit(request, env, "sms-test", RATE_LIMIT_WINDOW_MS, RATE_LIMIT_MAX_SMS_TEST);
-    const body = await parseJsonBody(request);
-    const channel = String(body.channel ?? "").trim().toLowerCase();
-    if (!NOTIFY_CHANNELS.has(channel)) {
-      throw new ApiError(400, "INVALID_INPUT", "channel must be whatsapp, sms, or email");
+  if (path === "/dashboard/stats" && method === "GET") {
+    return jsonResponse(request, env, { success: true, data: await getDashboardStats(env, authUser) });
+  }
+
+  if (path === "/dashboard/payment-summary" && method === "GET") {
+    const windows = {
+      rangeStart: optionalDateParam(url, "rangeStart"),
+      rangeEnd: optionalDateParam(url, "rangeEnd"),
+      currentMonthStart: requiredDate(url.searchParams.get("currentMonthStart"), "current month start"),
+      currentMonthEnd: requiredDate(url.searchParams.get("currentMonthEnd"), "current month end"),
+      selectedMonthStart: optionalDateParam(url, "selectedMonthStart"),
+      selectedMonthEnd: optionalDateParam(url, "selectedMonthEnd"),
+    };
+    if ((windows.rangeStart === null) !== (windows.rangeEnd === null) ||
+      (windows.selectedMonthStart === null) !== (windows.selectedMonthEnd === null) ||
+      windows.currentMonthStart >= windows.currentMonthEnd ||
+      (windows.rangeStart && windows.rangeStart >= windows.rangeEnd) ||
+      (windows.selectedMonthStart && windows.selectedMonthStart >= windows.selectedMonthEnd)) {
+      throw new ApiError(400, "INVALID_PAYMENT_SUMMARY_WINDOW", "Payment summary dates are invalid");
     }
-    const to = requiredString(body.to ?? body.phone ?? body.email, "destination");
-    const message = requiredString(body.message, "test message");
-    const maxLength = channel === "email" ? 2000 : SMS_MAX_LENGTH;
-    assertTestMessage(message, maxLength);
-    const provider = channel === "whatsapp" ? "openwa" : channel === "email" ? "appscript" : "smsgate";
-    const result = await dispatchSms(env, { phone: to, message, kind: "test", provider, clientRequestId: optionalClientRequestId(body.clientRequestId ?? body.client_request_id) });
-    logInfo("notify_test_sent", { channel, requestId: result.requestId, status: result.status });
-    return jsonResponse(request, env, { success: true, data: { requestId: result.requestId, status: result.status, channel } });
+    return jsonResponse(request, env, { success: true, data: await getPaymentReceiptSummary(env, authUser, windows) });
   }
 
   if (path === "/sms/send" && method === "POST") {
-    await applyRateLimit(request, env, "sms", RATE_LIMIT_WINDOW_MS, RATE_LIMIT_MAX_SMS_SEND);
+    await applyRateLimit(request, env, "sms", 15 * 60 * 1000, 10);
     const body = validateSmsInput(await parseJsonBody(request));
     const member = await getMember(env, authUser, body.memberId);
-    assertNotDeleted(member);
+    
+    const settings = await getSystemSettings(env);
+    const notificationSummary = getNotificationStatusSummary(settings, env);
 
-    const result = await dispatchSmart(env, {
-      phone: member.phone,
-      email: member.email,
-      message: body.message,
-      kind: "manual",
-      memberId: member.id,
-      clientRequestId: body.clientRequestId,
-      channel: body.channel,
-    });
-    // Only a confirmed send clears the reminder flag; queued messages keep it
-    // so the automatic retry (or the next 9 AM sweep via dedup) still covers
-    // the member instead of silently dropping them.
-    if (result.status === "sent" && body.markReminder) {
-      await markReminderSent(env, member.id);
+    const sendSmsChannel = body.type === "both" || body.type === "sms";
+    const sendWaChannel = body.type === "both" || body.type === "whatsapp";
+    const results = [];
+
+    const scopedSms = sendSmsChannel ? await workspaceSmsGate(env, workspaceOwnerId(authUser)) : null;
+    if (sendSmsChannel && (notificationSummary.smsConfigured || scopedSms) && notificationSummary.smsEnabled) {
+      try {
+        const requestId = await sendSms(env, member.phone, body.message, null, workspaceOwnerId(authUser));
+        results.push({ channel: "sms", status: "sent", requestId });
+        await recordMessageEvent(env, workspaceOwnerId(authUser), member.id, "sms", "sent", requestId, null);
+      } catch (error) {
+        const outcome = error?.deliveryUnknown ? "unknown" : "failed";
+        results.push({ channel: "sms", status: outcome, errorCode: error?.code ?? "SMS_SEND_FAILED" });
+        await recordMessageEvent(env, workspaceOwnerId(authUser), member.id, "sms", outcome, null, error?.code ?? "SMS_SEND_FAILED");
+      }
+    } else if (sendSmsChannel) {
+      results.push({ channel: "sms", status: "unavailable", errorCode: "SMS_NOT_CONFIGURED" });
+      await recordMessageEvent(env, workspaceOwnerId(authUser), member.id, "sms", "failed", null, "SMS_NOT_CONFIGURED");
     }
-    logInfo("sms_manual_send", { memberId: member.id, status: result.status, channel: result.channel ?? null, duplicate: result.duplicate === true });
-    return jsonResponse(request, env, { success: true, data: { requestId: result.requestId, status: result.status, duplicate: result.duplicate === true, channel: result.channel ?? null } });
+
+    if (sendWaChannel && notificationSummary.whatsAppConfigured && notificationSummary.whatsappEnabled) {
+      try {
+        const requestId = await sendWhatsApp(env, member.phone, body.message);
+        results.push({ channel: "whatsapp", status: "sent", requestId });
+        await recordMessageEvent(env, workspaceOwnerId(authUser), member.id, "whatsapp", "sent", requestId, null);
+      } catch (error) {
+        const outcome = error?.deliveryUnknown ? "unknown" : "failed";
+        results.push({ channel: "whatsapp", status: outcome, errorCode: error?.code ?? "WHATSAPP_SEND_FAILED" });
+        await recordMessageEvent(env, workspaceOwnerId(authUser), member.id, "whatsapp", outcome, null, error?.code ?? "WHATSAPP_SEND_FAILED");
+      }
+    } else if (sendWaChannel) {
+      results.push({ channel: "whatsapp", status: "unavailable", errorCode: "WHATSAPP_NOT_CONFIGURED" });
+      await recordMessageEvent(env, workspaceOwnerId(authUser), member.id, "whatsapp", "failed", null, "WHATSAPP_NOT_CONFIGURED");
+    }
+
+    const sent = results.filter((result) => result.status === "sent");
+    if (sent.length === 0) {
+      throw new ApiError(503, "NOTIFICATIONS_NOT_CONFIGURED", "Neither SMS nor WhatsApp is configured or enabled for this type");
+    }
+
+    return jsonResponse(request, env, {
+      success: true,
+      data: {
+        requestId: sent.at(-1)?.requestId ?? "sent",
+        results,
+        partial: results.some((result) => result.status !== "sent"),
+      },
+    });
+  }
+
+  if (path === "/notifications/summary" && method === "GET") {
+    const summary = await supabaseJson(env, "/rpc/notification_delivery_summary_for_trainer", {
+      method: "POST",
+      body: JSON.stringify({ p_owner_user_id: workspaceOwnerId(authUser) }),
+    });
+    return jsonResponse(request, env, { success: true, data: summary ?? {} });
+  }
+
+  if (path === "/notifications/reminder-issues" && method === "GET") {
+    const rows = await supabaseJson(env, "/rpc/list_notification_delivery_issues", {
+      method: "POST",
+      body: JSON.stringify({ p_owner_user_id: workspaceOwnerId(authUser) }),
+    });
+    const issues = (Array.isArray(rows) ? rows : []).map((row) => ({
+      id: row.delivery_id,
+      memberId: row.member_id,
+      reminderType: row.reminder_type,
+      channel: row.channel,
+      scheduledFor: row.scheduled_for,
+      status: row.status,
+      attemptCount: row.attempt_count,
+      nextAttemptAt: row.next_attempt_at,
+      lastErrorCode: row.last_error_code ?? undefined,
+      updatedAt: row.updated_at,
+    }));
+    return jsonResponse(request, env, { success: true, data: issues });
+  }
+
+  if (path === "/payment-claims" && method === "GET") {
+    assertTrainerWorkspace(authUser);
+    const rows = await supabaseJson(env, "/rpc/list_whatsapp_payment_claims", {
+      method: "POST",
+      body: JSON.stringify({ p_workspace_owner_user_id: workspaceOwnerId(authUser) }),
+    });
+    return jsonResponse(request, env, { success: true, data: (Array.isArray(rows) ? rows : []).map(mapPaymentClaim) });
+  }
+
+  const paymentClaimReviewMatch = path.match(/^\/payment-claims\/([^/]+)\/(approve|reject)$/);
+  if (paymentClaimReviewMatch && method === "POST") {
+    assertTrainerWorkspace(authUser);
+    const claimId = assertUuid(paymentClaimReviewMatch[1], "payment claim id");
+    const action = paymentClaimReviewMatch[2];
+    const body = await parseJsonBody(request);
+    const memberId = body.memberId ? assertUuid(body.memberId, "member id") : null;
+    let amount = null;
+    let paymentMethod = null;
+    let paidOn = null;
+    let receiptNo = null;
+    if (action === "approve") {
+      amount = parseClaimAmount(body.amount);
+      paymentMethod = assertEnum(body.method, PAYMENT_METHODS, "payment method");
+      paidOn = parseClaimDate(body.paidOn);
+      receiptNo = generateReceiptNo();
+    }
+    const note = body.note === undefined ? null : parseClaimNote(body.note);
+    let result;
+    try {
+      result = await supabaseJson(env, "/rpc/review_whatsapp_payment_claim", {
+        method: "POST",
+        body: JSON.stringify({
+          p_workspace_owner_user_id: workspaceOwnerId(authUser),
+          p_claim_id: claimId,
+          p_reviewer_user_id: authUser.id,
+          p_action: action,
+          p_member_id: memberId,
+          p_amount: amount,
+          p_method: paymentMethod,
+          p_paid_on: paidOn,
+          p_receipt_no: receiptNo,
+          p_note: note,
+          p_today: action === "approve" ? isoDateInTimeZone() : null,
+        }),
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "";
+      if (message.includes("PAYMENT_CLAIM_NOT_FOUND")) throw new ApiError(404, "PAYMENT_CLAIM_NOT_FOUND", "Payment claim not found");
+      if (message.includes("PAYMENT_CLAIM_ALREADY_REVIEWED")) throw new ApiError(409, "PAYMENT_CLAIM_ALREADY_REVIEWED", "This claim was already reviewed");
+      if (message.includes("MEMBER_NOT_FOUND")) throw new ApiError(404, "MEMBER_NOT_FOUND", "Selected member was not found in this gym");
+      if (message.includes("PAYMENT_ALREADY_SETTLED")) throw new ApiError(409, "PAYMENT_ALREADY_SETTLED", "This member has no remaining balance to collect");
+      if (message.includes("PAYMENT_EXCEEDS_BALANCE")) {
+        const balance = message.match(/₹([\d.]+)/)?.[1];
+        throw new ApiError(400, "PAYMENT_EXCEEDS_BALANCE", balance ? `The verified amount is higher than the open balance of ₹${balance}` : "The verified amount is higher than the open balance");
+      }
+      if (message.includes("PAYMENT_DATE_IN_FUTURE")) throw new ApiError(400, "PAYMENT_DATE_IN_FUTURE", "Payment date can’t be in the future");
+      throw error;
+    }
+    if (action === "approve") schedulePaymentReceiptDispatch(ctx, env);
+    return jsonResponse(request, env, { success: true, data: result });
+  }
+
+  const reviewReminderIssueMatch = path.match(/^\/notifications\/reminder-issues\/([^/]+)\/review$/);
+  if (reviewReminderIssueMatch && method === "POST") {
+    const deliveryId = reviewReminderIssueMatch[1];
+    if (!UUID_RE.test(deliveryId)) {
+      throw new ApiError(400, "INVALID_DELIVERY_ID", "Reminder delivery ID is invalid");
+    }
+    const reviewed = await supabaseJson(env, "/rpc/review_notification_delivery_issue", {
+      method: "POST",
+      body: JSON.stringify({ p_owner_user_id: workspaceOwnerId(authUser), p_delivery_id: deliveryId }),
+    });
+    if (reviewed !== true) throw new ApiError(404, "DELIVERY_ISSUE_NOT_FOUND", "Reminder delivery update was not found");
+    return jsonResponse(request, env, { success: true, data: { reviewed: true } });
+  }
+
+  if (path === "/sms/whatsapp-link" && method === "POST") {
+    const body = validateSmsMemberInput(await parseJsonBody(request));
+    const member = await getMember(env, authUser, body.memberId);
+    const text = encodeURIComponent(`Hi ${member.name}, your Fitness World membership update is ready. - Fitness World`);
+    return jsonResponse(request, env, { success: true, data: { url: `https://wa.me/91${member.phone}?text=${text}` } });
   }
 
   throw new ApiError(404, "NOT_FOUND", "Route not found");
@@ -551,58 +816,606 @@ async function handleRequest(request, env) {
 
 async function handleScheduled(controller, env) {
   const startedAt = new Date().toISOString();
-  // The retry sweep runs on every tick (throttled internally to ~15 min): it is
-  // the delivery guarantee for any message that failed its first attempt, and
-  // it runs even when the DB keep-alive toggle is off.
   try {
-    const retry = await runSmsRetrySweep(env);
-    if (retry.processed > 0) {
-      logInfo("scheduled_sms_retry_complete", { startedAt, ...retry });
+    if (controller.cron === "*/10 * * * *") {
+      const [sent, ownerReports, receipts, trainerFollowups, , gatewayHealth] = await Promise.all([
+        scheduledTask("reminders", () => runSmsReminder(env)),
+        scheduledTask("owner_reports", () => runOwnerMonthlyReports(env)),
+        scheduledTask("receipt_delivery", () => dispatchReceiptDeliveries(env)),
+        scheduledTask("trainer_followups", () => runTrainerFollowups(env)),
+        scheduledTask("keepalive", () => keepSupabaseAlive(env)),
+        scheduledTask("gateway_health", () => monitorGatewayHealth(env)),
+      ]);
+      logInfo("scheduled_reminder_retry_complete", { startedAt, sent, ownerReports, receipts, trainerFollowups, gatewayHealth });
+      return;
     }
-  } catch (error) {
-    logError("scheduled_sms_retry_failed", error);
-  }
 
-  // Each job is isolated: a failure in one must never skip the others.
-  if (controller.cron === KEEP_ALIVE_CRON) {
-    try {
-      const settings = await getSystemSettings(env);
-      if (settings.db_keep_alive_enabled === "false") {
-        logInfo("scheduled_keep_alive_skipped", { startedAt });
-        return;
-      }
-      await keepSupabaseAlive(env);
-      logInfo("scheduled_keep_alive_complete", { startedAt });
-    } catch (error) {
-      logError("scheduled_keep_alive_failed", error);
-    }
-    return;
-  }
-
-  if (controller.cron === EXPIRY_CRON) {
-    try {
+    if (controller.cron === EXPIRY_CRON) {
       const expired = await runExpireStatus(env);
-      await saveSystemSettings(env, { expiry_last_run_at: new Date().toISOString(), expiry_last_run_changed: String(expired) });
       logInfo("scheduled_expiry_complete", { startedAt, expired });
-    } catch (error) {
-      logError("scheduled_expiry_failed", error);
+      return;
     }
-    return;
-  }
 
-  if (controller.cron === SMS_CRON) {
+    if (controller.cron === SMS_CRON) {
+      const [sent, ownerReports, receipts, trainerFollowups] = await Promise.all([
+        scheduledTask("reminders", () => runSmsReminder(env)),
+        scheduledTask("owner_reports", () => runOwnerMonthlyReports(env)),
+        scheduledTask("receipt_delivery", () => dispatchReceiptDeliveries(env)),
+        scheduledTask("trainer_followups", () => runTrainerFollowups(env)),
+      ]);
+      logInfo("scheduled_sms_complete", { startedAt, sent, ownerReports, receipts, trainerFollowups });
+      return;
+    }
+
+    const [expired, sent] = await Promise.all([runExpireStatus(env), runSmsReminder(env)]);
+    logInfo("scheduled_maintenance_complete", { startedAt, expired, sent });
+  } catch (error) {
+    logError("scheduled_job_failed", error);
+  }
+}
+
+async function scheduledTask(name, task) {
+  try {
+    return await task();
+  } catch (error) {
+    logError("scheduled_task_failed", error, { task: name });
+    return 0;
+  }
+}
+
+function schedulePaymentReceiptDispatch(ctx, env) {
+  if (!ctx || typeof ctx.waitUntil !== "function") return;
+  ctx.waitUntil(scheduledTask("receipt_delivery_after_payment", () => dispatchReceiptDeliveries(env)));
+}
+
+export function parseTrainerWhatsAppReply(text) {
+  if (typeof text !== "string") return null;
+  const match = /^FW\s+LINK\s+([a-f0-9]{16})$/i.exec(text.trim());
+  return match ? { action: "link", code: match[1].toLowerCase() } : null;
+}
+
+async function receiveTrainerWhatsAppReply(env, body, ctx) {
+  const reply = parseTrainerWhatsAppReply(body.message);
+  const phone = typeof body.senderPhone === "string" ? normalizeTrainerWhatsAppPhone(body.senderPhone) : null;
+  const receivedAt = typeof body.receivedAt === "string" ? new Date(body.receivedAt) : null;
+  if (!reply || !phone || !receivedAt || !Number.isFinite(receivedAt.getTime())) return { accepted: false, reason: "invalid_trainer_command" };
+  const result = await supabaseJson(env, "/rpc/apply_trainer_whatsapp_reply", {
+    method: "POST",
+    body: JSON.stringify({ p_phone: phone, p_action: reply.action, p_code: reply.code,
+      p_amount: null, p_method: null, p_received_at: receivedAt.toISOString(),
+      p_receipt_no: null }),
+  });
+  const acknowledgement = result === "linked" ? "Your trainer WhatsApp is verified. Daily fees lists are now on. Monthly reports follow your gym report setting."
+    : null;
+  if (acknowledgement && ctx?.waitUntil) ctx.waitUntil(scheduledTask("trainer_reply_acknowledgement", () =>
+    sendWhatsApp(env, phone, `Fitness World: ${acknowledgement}`, `trainer-result-${reply.action}-${reply.code}`, "self_hosted")));
+  return { accepted: result === "linked", result };
+}
+
+function normalizeTrainerWhatsAppPhone(value) {
+  if (typeof value !== "string" || !/^[\d+ ()-]{10,20}$/.test(value.trim())) return null;
+  const digits = value.replace(/\D/g, "");
+  return /^(?:91)?[6-9]\d{9}$/.test(digits) ? `91${digits.slice(-10)}` : null;
+}
+
+function trainerFollowupsSite(env) {
+  return env.GYMOS_PUBLIC_URL || "https://fitness-world-gymos.vercel.app";
+}
+
+async function configureTrainerFollowups(env, user, body, ctx) {
+  const action = body?.action;
+  if (!["read", "link", "daily", "unlink", "queue"].includes(action)) {
+    throw new ApiError(400, "INVALID_FOLLOWUP_ACTION", "Choose a valid WhatsApp follow-up action.");
+  }
+  if (action === "daily" && typeof body.enabled !== "boolean") throw new ApiError(400, "INVALID_FOLLOWUP_SCHEDULE", "Choose on or off for the daily due list.");
+  const phone = action === "link" ? normalizeTrainerWhatsAppPhone(body.phone) : null;
+  if (action === "link" && !phone) throw new ApiError(400, "INVALID_TRAINER_PHONE", "Enter your Indian WhatsApp number.");
+  const code = action === "link" ? Array.from(crypto.getRandomValues(new Uint8Array(8)), byte => byte.toString(16).padStart(2, "0")).join("") : null;
+  const status = getNotificationStatusSummary(await getSystemSettings(env), env);
+  const sendingAvailable = status.whatsappEnabled && status.whatsAppConfigured && status.whatsappProvider === "self_hosted";
+  let settings;
+  try {
+    settings = await supabaseJson(env, "/rpc/configure_trainer_whatsapp_followups", {
+      method: "POST", body: JSON.stringify({ p_trainer: user.id, p_mode: action === "queue" ? "read" : action,
+        p_phone: phone, p_code: code, p_daily: action === "daily" ? body.enabled : null }),
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "";
+    if (message.includes("TRAINER_FOLLOWUP_WORKSPACE_REQUIRED")) throw new ApiError(403, "TRAINER_FOLLOWUP_WORKSPACE_REQUIRED", "Link this trainer account to the gym first.");
+    if (message.includes("TRAINER_FOLLOWUP_LINK_REQUIRED")) throw new ApiError(409, "TRAINER_FOLLOWUP_LINK_REQUIRED", "Verify your personal WhatsApp number first.");
+    if (message.includes("23505") || message.includes("trainer_whatsapp_followup_settings_phone_key")) {
+      throw new ApiError(409, "TRAINER_PHONE_ALREADY_LINKED", "This phone is assigned to another trainer account.");
+    }
+    throw error;
+  }
+  let linkDelivered = false;
+  if (code && sendingAvailable) {
     try {
-      const result = await runSmsReminder(env);
-      logInfo("scheduled_sms_complete", { startedAt, ...result });
+      const result = await sendWhatsApp(env, phone,
+        `Fitness World trainer setup. Reply to this message with:\nFW LINK ${code.toUpperCase()}\nThis code expires in 15 minutes. Linking enables your daily fees list. Only link if you requested this from your trainer account.`,
+        `trainer-link-${code}`, "self_hosted");
+      linkDelivered = result !== "skipped_disabled";
+    } catch { /* Keep the manual code usable if delivery is unavailable. */ }
+  }
+  if (action !== "queue") return { ...settings, sendingAvailable, linkDelivered, ...(code ? { linkMessage: `FW LINK ${code.toUpperCase()}` } : {}) };
+  if (!settings?.verified) throw new ApiError(409, "TRAINER_FOLLOWUP_LINK_REQUIRED", "Verify your personal WhatsApp number first.");
+  if (!sendingAvailable) throw new ApiError(409, "TRAINER_FOLLOWUP_SENDING_PAUSED", "WhatsApp sending is paused or the gym gateway is unavailable.");
+  const queued = await enqueueTrainerFollowups(env, user.id);
+  if (ctx?.waitUntil) ctx.waitUntil(scheduledTask("trainer_followups_send", () => dispatchTrainerFollowups(env)));
+  return { ...settings, sendingAvailable, queued: Number(queued ?? 0) };
+}
+
+async function enqueueTrainerFollowups(env, trainerId = null) {
+  return supabaseJson(env, "/rpc/enqueue_trainer_whatsapp_followups", { method: "POST",
+    body: JSON.stringify({ p_day: isoDateInTimeZone(), p_site: trainerFollowupsSite(env), p_trainer: trainerId }) });
+}
+
+export async function runTrainerFollowups(env, now = new Date()) {
+  const status = getNotificationStatusSummary(await getSystemSettings(env), env);
+  if (!status.whatsappEnabled || !status.whatsAppConfigured || status.whatsappProvider !== "self_hosted") return;
+  const hour = Number(new Intl.DateTimeFormat("en-GB", { timeZone: TIME_ZONE, hourCycle: "h23", hour: "2-digit" }).format(now));
+  if (hour >= 9) await enqueueTrainerFollowups(env);
+  await dispatchTrainerFollowups(env);
+}
+
+async function dispatchTrainerFollowups(env) {
+  const rows = await supabaseJson(env, "/rpc/claim_trainer_whatsapp_followup_deliveries", { method: "POST", body: "{}" });
+  for (const row of Array.isArray(rows) ? rows : []) {
+    let status = "sent";
+    try {
+      if (await sendWhatsApp(env, row.phone, row.content, row.id, "self_hosted") === "skipped_disabled") status = "pending";
     } catch (error) {
-      logError("scheduled_sms_failed", error);
+      status = error?.deliveryUnknown ? "unknown" : error?.deliveryRetryable ? "pending" : "failed";
     }
-    return;
+    await supabaseJson(env, "/rpc/finish_trainer_whatsapp_followup_delivery", { method: "POST",
+      body: JSON.stringify({ p_id: row.id, p_lease: row.lease_token, p_status: status }) });
+  }
+}
+
+export async function dispatchReceiptDeliveries(env) {
+  const settings = await getSystemSettings(env);
+  const status = getNotificationStatusSummary(settings, env);
+  let sent = 0;
+  if (status.whatsappEnabled && resolveWhatsappProvider(settings, env) === "self_hosted") {
+    const deliveries = await supabaseJson(env, "/rpc/claim_payment_receipt_deliveries", {
+      method: "POST",
+      body: JSON.stringify({ p_limit: 5 }),
+    });
+    for (const delivery of Array.isArray(deliveries) ? deliveries : []) {
+      let outcome = "sent";
+      let requestId = null;
+      let errorCode = null;
+      try {
+        const rows = await supabaseJson(env, `/payment_receipt_deliveries?receipt_id=eq.${encodeURIComponent(delivery.delivery_id)}&select=receipt_document`);
+        if (!Array.isArray(rows) || rows.length !== 1) throw new Error("Receipt delivery row is missing");
+        requestId = await sendWhatsApp(env, delivery.recipient_phone, delivery.message_body, delivery.delivery_id,
+          "self_hosted", rows[0].receipt_document);
+        if (requestId === "skipped_disabled") {
+          requestId = null;
+          outcome = "pending";
+          errorCode = "WHATSAPP_DISABLED";
+        }
+      } catch (error) {
+        outcome = error?.deliveryUnknown ? "unknown" : error?.deliveryRetryable ? "pending" : "failed";
+        errorCode = error instanceof ApiError ? error.code : "WHATSAPP_RECEIPT_SEND_FAILED";
+      }
+      try {
+        const finished = await supabaseJson(env, "/rpc/finish_payment_receipt_delivery", {
+          method: "POST",
+          body: JSON.stringify({
+            p_delivery_id: delivery.delivery_id,
+            p_lease_token: delivery.lease_token,
+            p_status: outcome,
+            p_provider_request_id: requestId,
+            p_error_code: errorCode,
+          }),
+        });
+        if (finished && outcome === "sent") sent += 1;
+      } catch (error) {
+        logError("receipt_delivery_status_failed", error, { deliveryId: delivery.delivery_id });
+      }
+    }
   }
 
-  // Unknown schedules must never mass-run jobs: the retry sweep above already
-  // ran (it rides every tick by design), so there is nothing left to do here.
-  logWarn("scheduled_unknown_cron", { startedAt, cron: controller.cron ?? null });
+  return sent;
+}
+
+export async function dispatchReceiptChannelDeliveries(env, channels) {
+  const allowed = Array.isArray(channels) ? [...new Set(channels.filter((channel) => channel === "email" || channel === "sms"))] : [];
+  if (!allowed.length) return 0;
+  const deliveries = await supabaseJson(env, "/rpc/claim_payment_receipt_channel_deliveries", {
+    method: "POST",
+    body: JSON.stringify({ p_limit: 10, p_channels: allowed }),
+  });
+  let sent = 0;
+  for (const delivery of Array.isArray(deliveries) ? deliveries : []) {
+    let outcome = "sent";
+    let requestId = null;
+    let errorCode = null;
+    try {
+      requestId = delivery.channel === "email"
+        ? await sendMemberReceiptEmail(env, delivery.recipient, delivery.subject, delivery.message_body, delivery.delivery_id)
+        : await sendSms(env, delivery.recipient, delivery.message_body, delivery.delivery_id,
+          (await supabaseJson(env, `/payment_receipt_channel_deliveries?select=owner_user_id&delivery_id=eq.${encodeURIComponent(delivery.delivery_id)}&limit=1`))?.[0]?.owner_user_id);
+      if (requestId === "skipped_disabled") {
+        requestId = null;
+        outcome = "pending";
+        errorCode = delivery.channel === "email" ? "EMAIL_DELIVERY_DISABLED" : "SMS_DISABLED";
+      }
+    } catch (error) {
+      outcome = error?.deliveryUnknown ? "unknown" : error?.deliveryRetryable ? "pending" : "failed";
+      errorCode = error instanceof ApiError ? error.code : delivery.channel === "email" ? "EMAIL_RECEIPT_SEND_FAILED" : "SMS_RECEIPT_SEND_FAILED";
+    }
+    try {
+      const finished = await supabaseJson(env, "/rpc/finish_payment_receipt_channel_delivery", {
+        method: "POST",
+        body: JSON.stringify({
+          p_delivery_id: delivery.delivery_id,
+          p_lease_token: delivery.lease_token,
+          p_status: outcome,
+          p_provider_request_id: requestId,
+          p_error_code: errorCode,
+        }),
+      });
+      if (finished && outcome === "sent") sent += 1;
+    } catch (error) {
+      logError("receipt_channel_delivery_status_failed", error, { deliveryId: delivery.delivery_id, channel: delivery.channel });
+    }
+  }
+  return sent;
+}
+
+async function sendMemberReceiptEmail(env, recipient, subject, content, deliveryId) {
+  if (!env.RESEND_API_KEY || !env.OWNER_REPORT_FROM_EMAIL) {
+    const error = new ApiError(503, "RECEIPT_EMAIL_NOT_CONFIGURED", "Email receipts need a Resend key and verified sender address.");
+    error.deliveryRetryable = Boolean(deliveryId);
+    throw error;
+  }
+  const deliveries = await supabaseJson(env,
+    `/payment_receipt_channel_deliveries?select=receipt_id,member_id,owner_user_id&delivery_id=eq.${encodeURIComponent(deliveryId)}&channel=eq.email&recipient=eq.${encodeURIComponent(recipient)}&limit=1`);
+  const delivery = deliveries?.[0];
+  if (!delivery) throw new ApiError(409, "RECEIPT_DELIVERY_NOT_FOUND", "Receipt delivery is unavailable.");
+  const receipts = await supabaseJson(env,
+    `/payment_receipts?select=receipt_no,amount,paid_on,method&owner_user_id=eq.${encodeURIComponent(delivery.owner_user_id)}&id=eq.${encodeURIComponent(delivery.receipt_id)}&limit=1`);
+  const members = await supabaseJson(env,
+    `/members?select=reg_no&owner_user_id=eq.${encodeURIComponent(delivery.owner_user_id)}&id=eq.${encodeURIComponent(delivery.member_id)}&status=neq.Deleted&limit=1`);
+  const receipt = validateReceiptDocument({
+    receiptNo: receipts?.[0]?.receipt_no,
+    memberCode: members?.[0]?.reg_no,
+    amount: Number(receipts?.[0]?.amount).toFixed(2),
+    paidOn: receipts?.[0]?.paid_on,
+    method: receipts?.[0]?.method,
+  });
+  if (!receipt) throw new ApiError(409, "RECEIPT_DOCUMENT_UNAVAILABLE", "Receipt PDF could not be prepared.");
+  const document = await renderReceiptPdf(receipt);
+  let response;
+  try {
+    response = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${env.RESEND_API_KEY}`,
+        "Content-Type": "application/json",
+        "Idempotency-Key": `fitness-world-payment-receipt-${deliveryId}`,
+      },
+      body: JSON.stringify({
+        from: env.OWNER_REPORT_FROM_EMAIL, to: [recipient], subject, text: content,
+        attachments: [{ filename: `Fitness-World-${receipt.receiptNo.replace(/\//g, "-")}.pdf`, content: document.toString("base64") }],
+      }),
+      signal: AbortSignal.timeout(20_000),
+    });
+  } catch {
+    const error = new ApiError(503, "RECEIPT_EMAIL_RESULT_UNKNOWN", "Email provider did not return a delivery result.");
+    error.deliveryUnknown = true;
+    throw error;
+  }
+  const payload = await safeJson(response);
+  if (!response.ok) {
+    const error = new ApiError(response.status === 429 || response.status >= 500 ? 503 : 502, "RECEIPT_EMAIL_REJECTED", "Email provider rejected the receipt.");
+    error.deliveryRetryable = response.status === 429 || response.status >= 500;
+    throw error;
+  }
+  return payload.id ?? "sent";
+}
+
+function indiaDateParts(date = new Date()) {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: TIME_ZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(date);
+  return Object.fromEntries(parts.map((part) => [part.type, part.value]));
+}
+
+export function currentMonthStartInIndia(date = new Date()) {
+  const values = indiaDateParts(date);
+  if (!values.year || !values.month) return null;
+  return `${values.year}-${values.month}-01`;
+}
+
+export function monthlyOwnerReportPeriodStart(date = new Date()) {
+  const values = indiaDateParts(date);
+  const year = Number(values.year);
+  const month = Number(values.month);
+  const day = Number(values.day);
+  const hour = Number(values.hour);
+  if (!Number.isFinite(year) || !Number.isFinite(month) || !Number.isFinite(day) || !Number.isFinite(hour)) return null;
+  const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  return day === lastDay && hour >= 9 ? `${values.year}-${values.month}-01` : null;
+}
+
+export function isOwnerMonthlyReportDue(periodStart, date = new Date()) {
+  if (typeof periodStart !== "string" || !/^\d{4}-\d{2}-01$/.test(periodStart)) return false;
+  const currentPeriod = currentMonthStartInIndia(date);
+  if (!currentPeriod) return false;
+  if (periodStart < currentPeriod) return true;
+  if (periodStart > currentPeriod || !monthlyOwnerReportPeriodStart(date)) return false;
+  return periodStart === currentPeriod;
+}
+
+function nextReportPeriodStart(periodStart) {
+  const [year, month] = periodStart.split("-").map(Number);
+  const next = new Date(Date.UTC(year, month, 1));
+  return `${next.getUTCFullYear()}-${String(next.getUTCMonth() + 1).padStart(2, "0")}-01`;
+}
+
+async function runOwnerMonthlyReports(env) {
+  const currentPeriod = currentMonthStartInIndia();
+  if (!currentPeriod) return 0;
+
+  let settingsRows;
+  try {
+    settingsRows = await supabaseJsonAll(env, "/gym_owner_report_settings?monthly_report_enabled=eq.true&select=workspace_owner_user_id,email_enabled,whatsapp_enabled,whatsapp_recipient,next_report_period_start");
+  } catch (error) {
+    logWarn("owner_monthly_reports_not_ready", { errorCode: error instanceof ApiError ? error.code : "REPORT_SETTINGS_UNAVAILABLE" });
+    return 0;
+  }
+  if (!settingsRows.length) return 0;
+
+  for (const settings of settingsRows) {
+    const workspaceOwnerUserId = settings.workspace_owner_user_id;
+    const periodStart = settings.next_report_period_start || currentPeriod;
+    if (!isOwnerMonthlyReportDue(periodStart)) continue;
+    const verifiedRecipients = await listVerifiedTrainerWhatsAppPhones(env, workspaceOwnerUserId);
+    if (!verifiedRecipients.length) continue;
+    let snapshot;
+    try {
+      snapshot = await supabaseJson(env, "/rpc/create_owner_monthly_report_snapshot", {
+        method: "POST",
+        body: JSON.stringify({ p_workspace_owner_user_id: workspaceOwnerUserId, p_period_start: periodStart }),
+      });
+    } catch (error) {
+      logError("owner_monthly_report_snapshot_failed", error, { workspaceOwnerUserId, periodStart });
+      continue;
+    }
+    const reportId = snapshot?.id;
+    const payload = snapshot?.payload;
+    if (!reportId || !payload) continue;
+
+    let queuedDeliveries = 0;
+    let enqueueFailed = false;
+    if (settings.whatsapp_enabled) {
+      try {
+        const messages = buildOwnerReportWhatsAppMessages(payload);
+        const recipients = verifiedRecipients;
+        if (!recipients.length) enqueueFailed = true;
+        for (const recipient of recipients) {
+          for (let index = 0; index < messages.length; index += 1) {
+            await enqueueOwnerReportDelivery(env, reportId, workspaceOwnerUserId, "whatsapp", recipient, index + 1, messages[index]);
+            queuedDeliveries += 1;
+          }
+        }
+      } catch (error) {
+        enqueueFailed = true;
+        logError("owner_monthly_report_whatsapp_enqueue_failed", error, { workspaceOwnerUserId, periodStart });
+      }
+    }
+
+    if (queuedDeliveries > 0 && !enqueueFailed) {
+      try {
+        await supabaseJson(env, `/gym_owner_report_settings?workspace_owner_user_id=eq.${encodeURIComponent(workspaceOwnerUserId)}&next_report_period_start=eq.${encodeURIComponent(periodStart)}`, {
+          method: "PATCH",
+          headers: { Prefer: "return=minimal" },
+          body: JSON.stringify({ next_report_period_start: nextReportPeriodStart(periodStart), updated_at: new Date().toISOString() }),
+        });
+      } catch (error) {
+        logError("owner_monthly_report_period_advance_failed", error, { workspaceOwnerUserId, periodStart });
+      }
+    }
+  }
+
+  return dispatchOwnerReportDeliveries(env);
+}
+
+async function enqueueOwnerReportDelivery(env, reportId, workspaceOwnerUserId, channel, recipient, segmentNumber, content) {
+  return supabaseJson(env, "/rpc/enqueue_owner_report_delivery", {
+    method: "POST",
+    body: JSON.stringify({
+      p_report_id: reportId,
+      p_workspace_owner_user_id: workspaceOwnerUserId,
+      p_channel: channel,
+      p_recipient: recipient,
+      p_segment_number: segmentNumber,
+      p_content: content,
+    }),
+  });
+}
+
+async function dispatchOwnerReportDeliveries(env) {
+  const availableChannels = [];
+  const notificationSettings = await getSystemSettings(env);
+  const notificationChannels = getNotificationStatusSummary(notificationSettings, env);
+  if (notificationChannels.whatsappEnabled && notificationChannels.whatsAppConfigured) availableChannels.push("whatsapp");
+  if (!availableChannels.length) return 0;
+
+  const deliveries = await supabaseJson(env, "/rpc/claim_due_owner_report_deliveries", {
+    method: "POST",
+    body: JSON.stringify({ p_limit: 20, p_channels: availableChannels }),
+  });
+  if (!Array.isArray(deliveries)) return 0;
+  let sent = 0;
+  for (const delivery of deliveries) {
+    let outcome = "failed";
+    let requestId = null;
+    let errorCode = null;
+    let retryable = false;
+    try {
+      if (delivery.channel === "whatsapp") {
+        requestId = await sendWhatsApp(env, delivery.recipient, delivery.content, delivery.delivery_id);
+        if (requestId === "skipped_disabled") {
+          const error = new ApiError(503, "WHATSAPP_DISABLED", "WhatsApp is disabled for owner reports");
+          error.deliveryRetryable = true;
+          throw error;
+        }
+      } else if (delivery.channel === "email") {
+        requestId = await sendOwnerReportEmail(env, delivery.recipient, delivery.content, delivery.delivery_id);
+      } else {
+        throw new ApiError(400, "INVALID_OWNER_REPORT_CHANNEL", "Unsupported owner report channel");
+      }
+      outcome = "sent";
+      sent += 1;
+    } catch (error) {
+      errorCode = error instanceof ApiError ? error.code : "OWNER_REPORT_DELIVERY_FAILED";
+      retryable = error?.deliveryRetryable === true;
+      outcome = error?.deliveryUnknown === true ? "unknown" : "failed";
+      logWarn("owner_report_delivery_failed", {
+        deliveryId: delivery.delivery_id,
+        channel: delivery.channel,
+        errorCode,
+        retryable,
+        outcome,
+      });
+    }
+
+    try {
+      await supabaseJson(env, "/rpc/finish_owner_report_delivery", {
+        method: "POST",
+        body: JSON.stringify({
+          p_delivery_id: delivery.delivery_id,
+          p_lease_token: delivery.lease_token,
+          p_outcome: outcome,
+          p_provider_request_id: requestId,
+          p_error_code: errorCode,
+          p_retryable: retryable,
+        }),
+      });
+    } catch (error) {
+      logError("owner_report_delivery_finish_failed", error, { deliveryId: delivery.delivery_id });
+    }
+  }
+  return sent;
+}
+
+async function sendOwnerReportEmail(env, recipient, content, deliveryId) {
+  if (!env.RESEND_API_KEY || !env.OWNER_REPORT_FROM_EMAIL) {
+    const error = new ApiError(503, "OWNER_REPORT_EMAIL_NOT_CONFIGURED", "Configure Resend and a verified sender before enabling owner report email.");
+    error.deliveryRetryable = Boolean(deliveryId);
+    throw error;
+  }
+  const period = content.match(/^Report period: (.+)$/m)?.[1] ?? "Monthly";
+  let response;
+  try {
+    response = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${env.RESEND_API_KEY}`,
+        "Content-Type": "application/json",
+        "Idempotency-Key": `fitness-world-monthly-report-${deliveryId}`,
+      },
+      body: JSON.stringify({
+        from: env.OWNER_REPORT_FROM_EMAIL,
+        to: [recipient],
+        subject: `Fitness World monthly payment report · ${period}`,
+        text: content,
+      }),
+      signal: AbortSignal.timeout(20_000),
+    });
+  } catch {
+    const error = new ApiError(503, "OWNER_REPORT_EMAIL_TIMEOUT", "Email provider did not return a delivery result");
+    error.deliveryRetryable = true;
+    throw error;
+  }
+  const payload = await safeJson(response);
+  if (!response.ok) {
+    const error = new ApiError(response.status >= 500 || response.status === 429 ? 503 : 502, "OWNER_REPORT_EMAIL_REJECTED", "Email provider rejected the owner report");
+    error.deliveryRetryable = response.status >= 500 || response.status === 429;
+    throw error;
+  }
+  return payload?.id ?? "sent";
+}
+
+function buildOwnerReportEmailText(report) {
+  const lines = [
+    "Fitness World · Monthly payment report",
+    `Report period: ${report.periodStart} to ${report.periodEnd}`,
+    `Generated: ${report.generatedAt}`,
+    "",
+    `Active members: ${Number(report.activeMemberCount ?? 0)}`,
+    `Members with no balance: ${Number(report.paidMemberCount ?? 0)}`,
+    `Members with balance due: ${Number(report.openBalanceMemberCount ?? 0)}`,
+    `Total balance due: ${formatInr(report.openBalanceAmount)}`,
+    `Collected this month: ${formatInr(report.periodCollectedAmount)} across ${Number(report.periodReceiptCount ?? 0)} receipts`,
+    "",
+    `CURRENTLY SETTLED (${Number(report.paidMemberCount ?? 0)})`,
+  ];
+  const paidMembers = Array.isArray(report.paidMembers) ? report.paidMembers : [];
+  if (paidMembers.length) {
+    for (const member of paidMembers) lines.push(`${safeReportText(member.regNo)} · ${safeReportText(member.name)} · ${safeReportText(member.status)} · ${safeReportText(member.planType)} · due ${safeReportText(member.membershipDue)}`);
+  } else lines.push("No settled member records.");
+  lines.push("", `OPEN BALANCES (${Number(report.openBalanceMemberCount ?? 0)})`);
+  const openMembers = Array.isArray(report.openBalanceMembers) ? report.openBalanceMembers : [];
+  if (openMembers.length) {
+    for (const member of openMembers) lines.push(`${safeReportText(member.regNo)} · ${safeReportText(member.name)} · balance ${formatInr(member.balanceAmount)} · plan due ${safeReportText(member.membershipDue)}`);
+  } else lines.push("No open balances.");
+  lines.push("", "PAYMENTS RECEIVED DURING THIS MONTH");
+  const receipts = Array.isArray(report.periodReceipts) ? report.periodReceipts : [];
+  if (receipts.length) {
+    for (const receipt of receipts) lines.push(`${safeReportText(receipt.paidOn)} · ${safeReportText(receipt.memberRegNo)} · ${safeReportText(receipt.memberName)} · ${formatInr(receipt.amount)} · ${safeReportText(receipt.method)} · ${safeReportText(receipt.receiptNo)}`);
+  } else lines.push("No receipts were recorded during this period.");
+  lines.push("", "Amounts come from GymOS receipt records. Verify external cash/UPI transfers before recording a receipt.");
+  return lines.join("\n");
+}
+
+function buildOwnerReportWhatsAppMessages(report) {
+  const lines = [
+    "FITNESS WORLD · MONTHLY REPORT",
+    `Period: ${report.periodStart} to ${report.periodEnd}`,
+    `Collected: ${formatInr(report.periodCollectedAmount)} · ${Number(report.periodReceiptCount ?? 0)} receipts`,
+    `Settled: ${Number(report.paidMemberCount ?? 0)} · Balance due: ${Number(report.openBalanceMemberCount ?? 0)} members / ${formatInr(report.openBalanceAmount)}`,
+    "",
+    `SETTLED (${Number(report.paidMemberCount ?? 0)})`,
+  ];
+  const paidMembers = Array.isArray(report.paidMembers) ? report.paidMembers : [];
+  if (paidMembers.length) {
+    for (const member of paidMembers) lines.push(`${safeReportText(member.regNo)} · ${safeReportText(member.name)} · ${safeReportText(member.status)}`);
+  } else lines.push("No settled member records.");
+  lines.push("", `BALANCE DUE (${Number(report.openBalanceMemberCount ?? 0)})`);
+  const openMembers = Array.isArray(report.openBalanceMembers) ? report.openBalanceMembers : [];
+  if (openMembers.length) {
+    for (const member of openMembers) lines.push(`${safeReportText(member.regNo)} · ${safeReportText(member.name)} · ${formatInr(member.balanceAmount)} · due ${safeReportText(member.membershipDue)}`);
+  } else lines.push("No open balances.");
+  const chunks = [];
+  let current = "";
+  for (const line of lines) {
+    if ((current ? current.length + 1 : 0) + line.length > 3300 && current) {
+      chunks.push(current);
+      current = line;
+    } else current += `${current ? "\n" : ""}${line}`;
+  }
+  if (current) chunks.push(current);
+  const total = chunks.length;
+  return chunks.map((chunk, index) => `${chunk}\n\nPart ${index + 1}/${total}`);
+}
+
+function safeReportText(value) {
+  return String(value ?? "—").replace(/[\r\n\t]+/g, " ").slice(0, 160);
+}
+
+function formatInr(value) {
+  const amount = Number(value ?? 0);
+  return `₹${Number.isFinite(amount) ? amount.toLocaleString("en-IN", { maximumFractionDigits: 2 }) : "0"}`;
 }
 
 function normalizeApiPath(pathname) {
@@ -613,23 +1426,127 @@ function normalizeApiPath(pathname) {
   return trimmed.startsWith("/api/") ? trimmed.slice(4) : trimmed;
 }
 
+function resolveWhatsappProvider(settings = {}, env = {}, fallbackToNone = false) {
+  if (settings.whatsapp_provider) return settings.whatsapp_provider;
+  if (env.WHATSAPP_INSTANCE_ID === "self_hosted") return "self_hosted";
+  if (env.WHATSAPP_INSTANCE_ID) return "ultramsg";
+  if (resolveWaGatewayUrl(settings, env) || resolveWaGatewayToken(settings, env)) return "self_hosted";
+  return fallbackToNone ? "none" : "self_hosted";
+}
+
+function getNotificationStatusSummary(settings = {}, env = {}) {
+  const smsgateUsername = settings.smsgate_username || env.SMSGATE_USERNAME;
+  const smsgatePassword = settings.smsgate_password || env.SMSGATE_PASSWORD;
+  const smsgateDeviceId = settings.smsgate_device_id || env.SMSGATE_DEVICE_ID;
+  const fast2SmsKey = settings.fast2sms_api_key || env.FAST2SMS_API_KEY;
+  const twilioSid = settings.twilio_account_sid || env.TWILIO_ACCOUNT_SID;
+  const twilioToken = settings.twilio_auth_token || env.TWILIO_AUTH_TOKEN;
+  const twilioFrom = settings.twilio_from_number || env.TWILIO_FROM_NUMBER;
+  const waInstanceId = settings.whatsapp_instance_id || env.WHATSAPP_INSTANCE_ID;
+  const waToken = settings.whatsapp_token || env.WHATSAPP_TOKEN;
+  const waGatewayUrl = resolveWaGatewayUrl(settings, env);
+  const waGatewayToken = resolveWaGatewayToken(settings, env);
+
+  const smsEnabled = settings.sms_enabled !== "false";
+  const whatsappEnabled = settings.whatsapp_enabled !== "false";
+  const whatsappProvider = resolveWhatsappProvider(settings, env);
+  const smsProvider = settings.sms_provider || "fast2sms";
+  const smsConfigured = Boolean(smsProvider === "smsgate" ? smsgateUsername && smsgatePassword && smsgateDeviceId :
+    smsProvider === "twilio" ? twilioSid && twilioToken && twilioFrom : fast2SmsKey);
+  const whatsAppConfigured = Boolean(
+    (whatsappProvider === "ultramsg" && waInstanceId && waToken) ||
+    (whatsappProvider === "self_hosted" && waGatewayUrl && waGatewayToken)
+  );
+
+  return {
+    smsEnabled,
+    smsConfigured,
+    smsAutoPaused: settings.sms_auto_reminder_paused === "true",
+    whatsappEnabled,
+    whatsAppConfigured,
+    whatsappAutoPaused: settings.whatsapp_auto_reminder_paused === "true",
+    whatsappProvider,
+  };
+}
+
+function resolveWaGatewayUrl(settings = {}, env = {}) {
+  const configured = (settings.whatsapp_gateway_url || env.WHATSAPP_GATEWAY_URL || "").trim();
+  if (!configured) return "";
+
+  let url;
+  try {
+    url = new URL(configured);
+  } catch {
+    return "";
+  }
+
+  const hostname = url.hostname.toLowerCase();
+  if (
+    url.protocol !== "https:" ||
+    !hostname ||
+    url.username ||
+    url.password ||
+    (url.pathname !== "" && url.pathname !== "/") ||
+    url.search ||
+    url.hash ||
+    hostname === "railway.app" ||
+    hostname.endsWith(".railway.app") ||
+    hostname === "gymos-whatsapp-gateway.onrender.com"
+  ) {
+    return "";
+  }
+
+  return url.origin;
+}
+
+function resolveWaGatewayToken(settings = {}, env = {}) {
+  return settings.whatsapp_gateway_token || env.WHATSAPP_GATEWAY_TOKEN || "";
+}
+
 async function parseJsonBody(request) {
-  const claimed = Number(request.headers.get("content-length") ?? "0");
-  if (claimed > 1_000_000) {
+  const length = Number(request.headers.get("content-length") ?? "0");
+  if (length > 1_000_000) {
     throw new ApiError(413, "BODY_TOO_LARGE", "Request body is too large");
   }
 
-  const text = await request.text();
-  // Measure actual bytes: chunked bodies carry no content-length.
-  if (new TextEncoder().encode(text).length > 1_000_000) {
-    throw new ApiError(413, "BODY_TOO_LARGE", "Request body is too large");
-  }
-  if (!text) {
+  try {
+    return await request.json();
+  } catch {
     throw new ApiError(400, "INVALID_JSON", "Request body must be valid JSON");
   }
+}
+
+async function parseJsonBodyLimited(request, maxBytes) {
+  const contentLength = Number(request.headers.get("content-length") ?? "0");
+  if (contentLength > maxBytes) throw new ApiError(413, "BODY_TOO_LARGE", "Request body is too large");
+  if (!request.body) throw new ApiError(400, "INVALID_JSON", "Request body must be valid JSON");
+  const reader = request.body.getReader();
+  const chunks = [];
+  let size = 0;
   try {
-    return JSON.parse(text);
-  } catch {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > maxBytes) {
+        await reader.cancel();
+        throw new ApiError(413, "BODY_TOO_LARGE", "Request body is too large");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  try {
+    const body = new Uint8Array(size);
+    let offset = 0;
+    for (const chunk of chunks) {
+      body.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return JSON.parse(new TextDecoder().decode(body));
+  } catch (error) {
+    if (error instanceof ApiError) throw error;
     throw new ApiError(400, "INVALID_JSON", "Request body must be valid JSON");
   }
 }
@@ -642,70 +1559,71 @@ async function authenticateTrainer(request, env) {
   }
 
   const key = supabasePublishableKey(env);
-  let response;
-  try {
-    response = await fetch(`${supabaseUrl(env)}/auth/v1/user`, {
-      headers: {
-        apikey: key,
-        Authorization: `Bearer ${token}`,
-      },
-      signal: AbortSignal.timeout(8000),
-    });
-  } catch (caught) {
-    throw new ApiError(503, "AUTH_UNAVAILABLE", "Sign-in service is unreachable. Please try again.");
-  }
+  const response = await fetch(`${supabaseUrl(env)}/auth/v1/user`, {
+    headers: {
+      apikey: key,
+      Authorization: `Bearer ${token}`,
+    },
+  });
 
   if (!response.ok) {
     throw new ApiError(401, "UNAUTHORIZED", "Invalid or expired session");
   }
 
   const user = await response.json();
-  await assertTrainerAllowed(env, user);
-  return user;
+  assertTrainerAllowed(env, user);
+  if (roleFromUser(user) === "developer") return { ...user, workspaceOwnerId: user.id, workspaceLinked: false };
+  const sharedOwner = await findTrainerWorkspaceOwnerId(env, user.id);
+  return { ...user, workspaceOwnerId: sharedOwner ?? user.id, workspaceLinked: Boolean(sharedOwner) && explicitRoleFromUser(user) === "trainer" };
+}
+
+async function resolveTrainerWorkspaceOwnerId(env, userId) {
+  return await findTrainerWorkspaceOwnerId(env, userId) ?? userId;
+}
+
+async function findTrainerWorkspaceOwnerId(env, userId) {
+  try {
+    const memberships = await supabaseJson(
+      env,
+      `/trainer_workspace_members?select=workspace_owner_user_id&user_id=eq.${encodeURIComponent(userId)}&limit=1`,
+    );
+    return memberships?.[0]?.workspace_owner_user_id ?? null;
+  } catch (error) {
+    logWarn("trainer_workspace_resolution_failed", {
+      userId,
+      errorCode: error instanceof ApiError ? error.code : "WORKSPACE_LOOKUP_FAILED",
+    });
+    throw new ApiError(503, "WORKSPACE_UNAVAILABLE", "The shared gym workspace could not be loaded. Please try again shortly.");
+  }
 }
 
 async function loginTrainer(env, body) {
-  if (!body || typeof body !== "object") {
-    throw new ApiError(400, "INVALID_LOGIN", "Email and password are required");
-  }
   const email = typeof body.email === "string" ? body.email.trim() : "";
   const password = typeof body.password === "string" ? body.password : "";
   if (!email.includes("@") || password.length < 6) {
     throw new ApiError(400, "INVALID_LOGIN", "Email and password are required");
   }
 
-  try {
-    const key = supabasePublishableKey(env);
-    const response = await fetch(`${supabaseUrl(env)}/auth/v1/token?grant_type=password`, {
-      method: "POST",
-      headers: {
-        apikey: key,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ email, password }),
-    });
+  const key = supabasePublishableKey(env);
+  const response = await fetch(`${supabaseUrl(env)}/auth/v1/token?grant_type=password`, {
+    method: "POST",
+    headers: {
+      apikey: key,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ email, password }),
+  });
 
-    const payload = await safeJson(response);
-    if (!response.ok || !payload?.access_token || !payload?.user) {
-      throw new ApiError(401, "LOGIN_FAILED", "Invalid email or password");
-    }
-    await assertTrainerAllowed(env, payload.user);
-    return {
-      token: payload.access_token,
-      trainer: trainerFromUser(payload.user),
-    };
-  } catch (error) {
-    if (error instanceof ApiError && error.status === 400) {
-      throw error;
-    }
-    if (error instanceof ApiError && error.status >= 500) {
-      throw error;
-    }
-    // Generic response: must not reveal whether the email exists, is
-    // unconfirmed, or simply isn't allowlisted.
-    logWarn("login_failed", { email });
-    throw new ApiError(401, "LOGIN_FAILED", "Invalid email or password");
+  const payload = await safeJson(response);
+  if (!response.ok || !payload?.access_token || !payload?.user) {
+    throw new ApiError(401, "LOGIN_FAILED", payload?.msg ?? payload?.message ?? "Unable to sign in");
   }
+  assertTrainerAllowed(env, payload.user);
+
+  return {
+    token: payload.access_token,
+    trainer: trainerFromUser(payload.user),
+  };
 }
 
 function trainerFromUser(user) {
@@ -720,11 +1638,10 @@ function trainerFromUser(user) {
   };
 }
 
-async function assertTrainerAllowed(env, user) {
-  // Strict: ONLY allowlisted emails can log in. Server-set roles decide
-  // the level (developer vs trainer) but can never smuggle in an account.
+function assertTrainerAllowed(env, user) {
   const email = normalizeEmail(user?.email);
-  if (!email || !(await allowedTrainerEmailSet(env)).has(email)) {
+  const role = explicitRoleFromUser(user);
+  if (!email || (!allowedTrainerEmails(env).has(email) && role !== "developer" && role !== "trainer")) {
     throw new ApiError(403, "TRAINER_NOT_ALLOWED", "This trainer account is not allowed to access GymOS");
   }
 }
@@ -733,10 +1650,8 @@ function roleFromUser(user) {
   return explicitRoleFromUser(user) ?? "trainer";
 }
 
-export function explicitRoleFromUser(user) {
-  // No hardcoded emails: developer comes ONLY from server-writable
-  // app_metadata (set once in the Supabase dashboard). user_metadata is
-  // client-writable and must never grant roles (self-promotion).
+function explicitRoleFromUser(user) {
+  // Only server-managed app_metadata can grant a role. user_metadata is user-editable.
   const role = user?.app_metadata?.role;
   return role === "developer" || role === "trainer" ? role : undefined;
 }
@@ -753,10 +1668,252 @@ function assertTrainerWorkspace(user) {
   }
 }
 
-// Single-gym shared workspace: every trainer sees every member record.
-// owner_user_id is a creator audit trail, not an access boundary.
 function ownerFilter(user) {
-  return "not.is.null";
+  return `eq.${workspaceOwnerId(user)}`;
+}
+
+export function workspaceOwnerId(user) {
+  return user?.workspaceOwnerId ?? user?.id;
+}
+
+async function getTrainerWorkspace(env) {
+  const accounts = (await listAllTrainerAccounts(env)).filter((account) => account.role === "trainer");
+  if (!accounts.length) return { members: [], primaryOwnerUserId: null };
+  const userIds = new Set(accounts.map((account) => account.id));
+  const rows = await listWorkspaceMemberships(env);
+  const members = rows
+    .filter((row) => userIds.has(row.user_id))
+    .map((row) => ({ userId: row.user_id, workspaceOwnerUserId: row.workspace_owner_user_id }));
+  const linked = members.find((member) => member.userId !== member.workspaceOwnerUserId);
+  return {
+    members,
+    primaryOwnerUserId: linked?.workspaceOwnerUserId ?? null,
+  };
+}
+
+async function listWorkspaceMemberships(env) {
+  return supabaseJsonAll(env, "/trainer_workspace_members?select=user_id,workspace_owner_user_id");
+}
+
+function gymReminderProviderReady(status, channel) {
+  return channel === "sms"
+    ? status.smsEnabled && status.smsConfigured && !status.smsAutoPaused
+    : status.whatsappEnabled && status.whatsAppConfigured && !status.whatsappAutoPaused;
+}
+
+async function getTrainerWorkspaceSettings(env, user) {
+  if (!user.workspaceLinked) return { linked: false, trainerEmails: [], primary: false };
+  const owner = workspaceOwnerId(user);
+  const [rows, trainerEmails, providerSettings] = await Promise.all([
+    supabaseJson(env, `/gym_reminder_preferences?workspace_owner_user_id=eq.${encodeURIComponent(owner)}&select=sms_paused,whatsapp_paused&limit=1`),
+    listOwnerEmailsForWorkspace(env, owner),
+    getSystemSettings(env),
+  ]);
+  const status = getNotificationStatusSummary(providerSettings, env);
+  const scopedSms = await supabaseJson(env, `/gym_smsgate_settings?select=workspace_owner_user_id&workspace_owner_user_id=eq.${encodeURIComponent(owner)}&limit=1`);
+  if (scopedSms?.length) status.smsConfigured = true;
+  const row = rows?.[0];
+  return { linked: true, primary: user.id === owner, trainerEmails,
+    channelSettings: {
+      sms: { paused: row?.sms_paused === true, providerReady: gymReminderProviderReady(status, "sms") },
+      whatsapp: { paused: row?.whatsapp_paused === true, providerReady: gymReminderProviderReady(status, "whatsapp") },
+    },
+    emailReceiptsConfigured: false,
+    whatsappReceiptsConfigured: status.whatsappEnabled && status.whatsAppConfigured && status.whatsappProvider === "self_hosted",
+  };
+}
+
+async function linkTrainerWorkspace(env, primaryOwnerUserId, secondaryOwnerUserId) {
+  if (primaryOwnerUserId === secondaryOwnerUserId) {
+    throw new ApiError(400, "TWO_DIFFERENT_OWNER_ACCOUNTS_REQUIRED", "Choose two different owner accounts.");
+  }
+  const trainers = (await listAllTrainerAccounts(env)).filter((account) => account.role === "trainer");
+  if (!trainers.some((account) => account.id === primaryOwnerUserId) ||
+      !trainers.some((account) => account.id === secondaryOwnerUserId)) {
+    throw new ApiError(409, "TRAINER_ACCOUNTS_REQUIRED", "Choose two trainer accounts to link their gym workspace.");
+  }
+  const memberships = await listWorkspaceMemberships(env);
+  const primary = memberships.find((row) => row.user_id === primaryOwnerUserId);
+  if (primary?.workspace_owner_user_id === primaryOwnerUserId) {
+    try {
+      const data = await supabaseJson(env, "/rpc/attach_trainer_to_gym", { method: "POST",
+        body: JSON.stringify({ p_owner: primaryOwnerUserId, p_trainer: secondaryOwnerUserId }) });
+      return { ...data, members: 0, receipts: 0, renewals: 0, gymClosures: 0, consentEvents: 0,
+        notificationDeliveries: 0, messageEvents: 0 };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "";
+      if (message.includes("TRAINER_OWNS_ANOTHER_WORKSPACE")) throw new ApiError(409, "TRAINER_OWNS_ANOTHER_WORKSPACE", "This trainer already owns data in a separate workspace. Review those records before combining access.");
+      if (message.includes("ACCOUNT_LIMIT_REACHED")) throw new ApiError(409, "ACCOUNT_LIMIT_REACHED", "This gym already has three linked trainers.");
+      throw error;
+    }
+  }
+  if (memberships.length) throw new ApiError(409, "PRIMARY_ACCOUNT_REQUIRED", "Choose the existing primary gym account to add a trainer.");
+  const result = await supabaseJson(env, "/rpc/link_fitness_world_owner_accounts", {
+    method: "POST",
+    body: JSON.stringify({
+      p_primary_owner_user_id: primaryOwnerUserId,
+      p_secondary_owner_user_id: secondaryOwnerUserId,
+    }),
+  });
+  logInfo("trainer_workspace_linked", {
+    workspaceOwnerUserId: primaryOwnerUserId,
+    ownerAccountCount: 2,
+    movedMembers: Number(result?.members ?? 0),
+  });
+  return result;
+}
+
+export async function handleGatewayWhatsAppAlerts(env, settings, state, status) {
+  const developerPhone = normalizeTrainerWhatsAppPhone(settings.developer_alert_whatsapp);
+  if (!developerPhone) return;
+  if (state?.active_incident_id) {
+    await supabaseJson(env, "/gateway_whatsapp_alerts?on_conflict=incident_id,recipient_phone", {
+      method: "POST", headers: { Prefer: "resolution=ignore-duplicates,return=minimal" },
+      body: JSON.stringify({ incident_id: state.active_incident_id, recipient_phone: developerPhone,
+        incident_status: status }),
+    });
+  }
+  // The same disconnected sender cannot deliver an outage message. Preserve it until recovery.
+  if (status !== "connected") return;
+  const pending = await supabaseJson(env, "/gateway_whatsapp_alerts?status=eq.pending&select=id,recipient_phone,incident_status,created_at&order=created_at.asc&limit=5");
+  for (const row of pending ?? []) {
+    try {
+      const result = await sendWhatsApp(env, row.recipient_phone,
+        `Fitness World service alert: the gym WhatsApp was ${row.incident_status} at ${row.created_at}. The connection is available again. This alert was queued during the outage. Open Developer Settings to review service health.`,
+        row.id, "self_hosted");
+      if (result === "skipped_disabled") continue;
+      await supabaseJson(env, `/gateway_whatsapp_alerts?id=eq.${encodeURIComponent(row.id)}`, {
+        method: "PATCH", headers: { Prefer: "return=minimal" },
+        body: JSON.stringify({ status: "sent", sent_at: new Date().toISOString() }),
+      });
+    } catch { /* The saved delivery key makes a later retry safe. */ }
+  }
+}
+
+const GATEWAY_LOW_DISK_WARNING_MB = 1024;
+
+function dailyGatewayDiskAlertId(date = new Date()) {
+  const day = date.toISOString().slice(0, 10).replaceAll("-", "");
+  return `f17e5519-7e36-4ad3-a229-${day}0000`;
+}
+
+async function deliverGatewayHealthEmailAlert(env, incidentId, recipients, subject, text) {
+  for (const recipientEmail of [...new Set(recipients.map(normalizeEmail).filter(Boolean))]) {
+    await supabaseJson(env, "/gateway_health_alert_deliveries?on_conflict=incident_id,recipient_email", {
+      method: "POST",
+      headers: { Prefer: "resolution=ignore-duplicates,return=minimal" },
+      body: JSON.stringify({ incident_id: incidentId, recipient_email: recipientEmail }),
+    });
+  }
+
+  const appsScriptConfigured = Boolean((env.GYMOS_MAIL_SCRIPT_URL && env.GYMOS_MAIL_SECRET) ||
+    (env.HEALTH_MAIL_SCRIPT_URL && env.HEALTH_MAIL_SECRET));
+  const resendConfigured = Boolean(env.RESEND_API_KEY && env.OWNER_REPORT_FROM_EMAIL);
+  if (!appsScriptConfigured && !resendConfigured) return { configured: false, sent: 0 };
+
+  const pending = await supabaseJson(env,
+    `/gateway_health_alert_deliveries?select=id,recipient_email,attempts&incident_id=eq.${encodeURIComponent(incidentId)}&status=neq.sent&attempts=lt.5&limit=10`);
+  let sent = 0;
+  for (const delivery of pending ?? []) {
+    let delivered = false;
+    let errorCode = null;
+    try {
+      let response;
+      // Prefer the signed mailer during credential rotation; keep the legacy route as a
+      // temporary fallback until the Apps Script project and Worker secrets are cut over.
+      if (env.HEALTH_MAIL_SCRIPT_URL && env.HEALTH_MAIL_SECRET) {
+        const url = new URL(env.HEALTH_MAIL_SCRIPT_URL);
+        if (url.protocol !== "https:" || url.hostname !== "script.google.com" || !url.pathname.endsWith("/exec"))
+          throw new Error("Invalid health mail endpoint");
+        const payload = JSON.stringify({ time: Date.now(), id: delivery.id, to: delivery.recipient_email, subject, text });
+        const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(env.HEALTH_MAIL_SECRET),
+          { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+        const signature = Array.from(new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(payload))),
+          byte => byte.toString(16).padStart(2, "0")).join("");
+        response = await fetch(url.href, { method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ payload, signature }), signal: AbortSignal.timeout(15_000) });
+        delivered = response.ok && (await safeJson(response))?.ok === true;
+      } else if (env.GYMOS_MAIL_SCRIPT_URL && env.GYMOS_MAIL_SECRET) {
+        const url = new URL(env.GYMOS_MAIL_SCRIPT_URL);
+        if (url.protocol !== "https:" || url.hostname !== "script.google.com" || !url.pathname.endsWith("/exec"))
+          throw new Error("Invalid GymOS mail endpoint");
+        response = await fetch(url.href, { method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ secret: env.GYMOS_MAIL_SECRET, to: delivery.recipient_email,
+            subject, text, key: `gateway-health-${delivery.id}` }), signal: AbortSignal.timeout(15_000) });
+        delivered = response.ok && (await safeJson(response))?.ok === true;
+      } else {
+        response = await fetch("https://api.resend.com/emails", {
+          method: "POST", headers: { Authorization: `Bearer ${env.RESEND_API_KEY}`, "Content-Type": "application/json",
+            "Idempotency-Key": `fitness-world-gateway-health-${delivery.id}` },
+          body: JSON.stringify({ from: env.OWNER_REPORT_FROM_EMAIL, to: [delivery.recipient_email], subject, text }),
+          signal: AbortSignal.timeout(15_000),
+        });
+        delivered = response.ok;
+      }
+      if (!delivered) errorCode = `EMAIL_HTTP_${response.status}`;
+    } catch {
+      errorCode = "EMAIL_UNAVAILABLE";
+    }
+    if (delivered) sent += 1;
+    await supabaseJson(env, `/gateway_health_alert_deliveries?id=eq.${encodeURIComponent(delivery.id)}`, {
+      method: "PATCH",
+      headers: { Prefer: "return=minimal" },
+      body: JSON.stringify({ status: delivered ? "sent" : "failed", attempts: delivery.attempts + 1,
+        last_error: errorCode, sent_at: delivered ? new Date().toISOString() : null }),
+    });
+  }
+  return { configured: true, sent };
+}
+
+export async function monitorGatewayHealth(env) {
+  const settings = await getSystemSettings(env);
+  const gatewayUrl = resolveWaGatewayUrl(settings, env);
+  let status = "unconfigured";
+  let metrics = {};
+  if (gatewayUrl && resolveWhatsappProvider(settings, env, true) === "self_hosted") {
+    status = "unavailable";
+    try {
+      const gatewayToken = resolveWaGatewayToken(settings, env);
+      const response = await fetch(`${gatewayUrl}/status`, {
+        headers: gatewayToken ? { Authorization: `Bearer ${gatewayToken}` } : {},
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (response.ok) {
+        const payload = await safeJson(response);
+        status = payload?.status === "connected" ? "connected" : "disconnected";
+        const metric = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null;
+        metrics = { p_uptime_seconds: metric(payload?.uptimeSeconds),
+          p_memory_rss_mb: metric(payload?.memoryRssMb),
+          p_disk_total_mb: metric(payload?.diskTotalMb), p_disk_free_mb: metric(payload?.diskFreeMb) };
+      }
+    } catch {
+      // An unreachable app is different from a running app with a disconnected session.
+    }
+  }
+  const state = await supabaseJson(env, "/rpc/record_gateway_health_check", {
+    method: "POST", body: JSON.stringify({ p_status: status, ...metrics }),
+  });
+  try { await handleGatewayWhatsAppAlerts(env, settings, state, status); } catch { logWarn("gateway_whatsapp_alert_queue_failed", {}); }
+
+  const diskFreeMb = metrics.p_disk_free_mb;
+  let diskAlert = null;
+  if (diskFreeMb !== null && diskFreeMb < GATEWAY_LOW_DISK_WARNING_MB) {
+    const incidentId = dailyGatewayDiskAlertId();
+    diskAlert = await deliverGatewayHealthEmailAlert(env, incidentId, [DEVELOPER_INCIDENT_EMAIL],
+      "Fitness World VPS disk space is low",
+      `The Fitness World gateway server reports ${diskFreeMb} MiB free, below the ${GATEWAY_LOW_DISK_WARNING_MB} MiB warning level. Check the Altare app data volume and remove only safe, expired files or increase available storage. WhatsApp session data is stored on that volume. The alert is deduplicated to one delivery per day.`);
+  }
+  if (!state?.active_incident_id) return { status, failureCount: state?.failure_count ?? 0, diskAlert };
+
+  // Rebuild the outbox on every check. A crash between the incident and this insert is recoverable.
+  let trainers = [];
+  try { trainers = (await listAllTrainerAccounts(env)).filter(account => account.role === "trainer"); }
+  catch { logWarn("gateway_trainer_recipients_unavailable", {}); }
+  const recipients = [DEVELOPER_INCIDENT_EMAIL, ...trainers.map(account => account.email)];
+  const alert = await deliverGatewayHealthEmailAlert(env, state.active_incident_id, recipients,
+    "Fitness World service needs attention",
+    `The gym server or WhatsApp connection is ${status === "unavailable" ? "unreachable" : "disconnected"}. Open Fitness World → Settings → WhatsApp to check its status and scan the QR code if needed. This is an automatic alert for the current incident.`);
+  return { status, failureCount: state.failure_count, alertsSent: alert.sent, emailConfigured: alert.configured, diskAlert };
 }
 
 async function developerDiagnostics(env) {
@@ -784,41 +1941,33 @@ async function developerDiagnostics(env) {
 
   const settings = await getSystemSettings(env);
   const accounts = await listAllTrainerAccounts(env);
-
-  const smsgateUsername = settings.smsgate_username || env.SMSGATE_USERNAME;
-  const smsgatePassword = settings.smsgate_password || env.SMSGATE_PASSWORD;
-
-  const smsEnabled = settings.sms_enabled !== "false";
-  const smsgateConfigured = Boolean(smsgateUsername && smsgatePassword);
-  const smsOutbox = await smsOutboxStats(env);
+  const notificationSummary = getNotificationStatusSummary(settings, env);
+  const waGatewayUrl = resolveWaGatewayUrl(settings, env);
+  const configuredProvider = resolveWhatsappProvider(settings, env, true);
+  let gatewayHealth = null;
+  let gatewayAlertDeliveries = [];
+  try {
+    gatewayHealth = (await supabaseJson(env, "/gateway_health_state?select=status,checked_at,last_connected_at,failure_count,incident_started_at,active_incident_id,last_metrics_at,uptime_seconds,memory_rss_mb,disk_total_mb,disk_free_mb&id=eq.1&limit=1"))?.[0] ?? null;
+    if (gatewayHealth?.active_incident_id) {
+      gatewayAlertDeliveries = await supabaseJson(env,
+        `/gateway_health_alert_deliveries?select=recipient_email,status,attempts,last_error,sent_at&incident_id=eq.${encodeURIComponent(gatewayHealth.active_incident_id)}&order=created_at.asc`);
+    }
+  } catch (error) {
+    logWarn("gateway_health_diagnostics_unavailable", { message: error instanceof Error ? error.message : "Unknown error" });
+  }
 
   return {
     api: "ok",
     supabase,
-    smsConfigured: smsgateConfigured && smsEnabled,
-    smsgateConfigured: smsgateConfigured && smsEnabled,
+    smsConfigured: notificationSummary.smsConfigured && notificationSummary.smsEnabled,
+    whatsAppConfigured: notificationSummary.whatsAppConfigured && notificationSummary.whatsappEnabled,
+    gatewayHealth,
+    gatewayAlertDeliveries,
     memberOwnershipReady,
     orphanMembers,
     expiredActiveMembers,
     totalMembers,
     totalAttendance,
-    sms: {
-      logsReady: smsOutbox.logsReady,
-      queued: smsOutbox.queued,
-      failedLast24h: smsOutbox.failedLast24h,
-      sentToday: smsOutbox.sentToday,
-      deliveredToday: smsOutbox.deliveredToday,
-      lastRunAt: settings.sms_last_run_at ?? null,
-      lastRunSent: Number(settings.sms_last_run_sent ?? 0),
-      lastRunFailed: Number(settings.sms_last_run_failed ?? 0),
-      lastRunQueued: Number(settings.sms_last_run_queued ?? 0),
-      lastRunSkipped: Number(settings.sms_last_run_skipped ?? 0),
-      lastRunError: settings.sms_last_run_error ?? "",
-      lastRetryAt: settings.sms_last_retry_run ?? null,
-      lastRetrySent: Number(settings.sms_last_retry_sent ?? 0),
-      lastExpiryRunAt: settings.expiry_last_run_at ?? null,
-      lastExpiryChanged: Number(settings.expiry_last_run_changed ?? 0),
-    },
     accounts: {
       total: accounts.length,
       developers: accounts.filter((account) => account.role === "developer").length,
@@ -827,17 +1976,27 @@ async function developerDiagnostics(env) {
     cron: {
       expiry: "00:00 IST daily",
       sms: "09:00 IST daily",
-      retrySweep: "every ~15 min (piggybacked on worker ticks)",
     },
     settings: {
       sms_enabled: settings.sms_enabled ?? "true",
-      smsgate_username: settings.smsgate_username ?? (env.SMSGATE_USERNAME ?? ""),
-      smsgate_password: "",
-      smsgate_password_configured: Boolean(settings.smsgate_password || env.SMSGATE_PASSWORD),
-      smsgate_device_id: settings.smsgate_device_id ?? (env.SMSGATE_DEVICE_ID ?? ""),
-      smsgate_sim_number: settings.smsgate_sim_number ?? (env.SMSGATE_SIM_NUMBER ?? ""),
+      sms_provider: settings.sms_provider ?? "smsgate",
+      smsgate_username: settings.smsgate_username ?? "",
+      smsgate_device_id: settings.smsgate_device_id ?? "",
+      whatsapp_enabled: settings.whatsapp_enabled ?? "true",
+      whatsapp_provider: configuredProvider,
+      whatsapp_gateway_url: waGatewayUrl,
+      // Never return plaintext secrets over HTTP or echo Worker env secrets back into DB settings.
+      whatsapp_gateway_token: "",
+      developer_alert_whatsapp: settings.developer_alert_whatsapp ?? "",
+      whatsapp_instance_id: settings.whatsapp_instance_id ?? (env.WHATSAPP_INSTANCE_ID ?? ""),
+      whatsapp_token: "",
+      fast2sms_api_key: "",
       db_keep_alive_enabled: settings.db_keep_alive_enabled ?? "false",
       sms_auto_reminder_paused: settings.sms_auto_reminder_paused ?? "false",
+      whatsapp_auto_reminder_paused: settings.whatsapp_auto_reminder_paused ?? "false",
+      twilio_account_sid: settings.twilio_account_sid ?? (env.TWILIO_ACCOUNT_SID ?? ""),
+      twilio_auth_token: "",
+      twilio_from_number: settings.twilio_from_number ?? (env.TWILIO_FROM_NUMBER ?? ""),
     },
     checkedAt: new Date().toISOString(),
   };
@@ -854,12 +2013,10 @@ async function runDeveloperFix(env, body) {
   }
   if (action === "send-sms-reminder") {
     const targetDate = isoDateInTimeZone(addDays(new Date(), 3));
-    const result = await runSmsReminder(env);
+    const sent = await runSmsReminder(env);
     return {
       message: "SMS reminder sweep completed",
-      sent: result.sent,
-      failed: result.failed,
-      queued: result.queued,
+      sent,
       targetDate,
     };
   }
@@ -874,41 +2031,141 @@ async function listTrainerAccounts(env, currentUser) {
   }));
 }
 
+async function listUnassignedMembers(env) {
+  const params = new URLSearchParams({
+    select: "id,reg_no,name,membership_start,membership_due,status",
+    owner_user_id: "is.null",
+    order: "reg_no.asc,id.asc",
+  });
+  const rows = await supabaseJsonAll(env, `/members?${params.toString()}`);
+  return rows.map((row) => ({
+    id: row.id,
+    regNo: row.reg_no,
+    name: row.name,
+    membershipStart: row.membership_start,
+    membershipDue: row.membership_due,
+    status: row.status,
+  }));
+}
+
+async function assignOrphanMember(env, memberId, targetUserId) {
+  const accounts = await listAllTrainerAccounts(env);
+  const target = accounts.find((account) => account.id === targetUserId);
+  if (!target || target.role !== "trainer") {
+    throw new ApiError(400, "INVALID_TRANSFER_TARGET", "Choose an existing trainer account to receive this member.");
+  }
+  const targetWorkspaceOwnerId = await resolveTrainerWorkspaceOwnerId(env, targetUserId);
+  let result;
+  try {
+    result = await supabaseJson(env, "/rpc/assign_orphan_member_owner_atomic", {
+      method: "POST",
+      body: JSON.stringify({ p_member_id: memberId, p_target_user_id: targetWorkspaceOwnerId }),
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (message.includes("ORPHAN_MEMBER_NOT_FOUND")) {
+      throw new ApiError(409, "ORPHAN_MEMBER_ALREADY_ASSIGNED", "This member was already assigned. Refresh the ownership review and try again.");
+    }
+    throw error;
+  }
+  const assignment = {
+    message: "Member ownership assigned successfully.",
+    memberId: result?.memberId ?? memberId,
+    regNo: result?.regNo ?? "",
+    receipts: Number(result?.receipts ?? 0),
+    renewals: Number(result?.renewals ?? 0),
+  };
+  logInfo("developer_orphan_member_assigned", {
+    memberId: assignment.memberId,
+    targetUserId,
+    receipts: assignment.receipts,
+    renewals: assignment.renewals,
+  });
+  return assignment;
+}
+
 async function listAllTrainerAccounts(env) {
   const payload = await supabaseAuthAdminJson(env, "/users?page=1&per_page=1000");
   const users = Array.isArray(payload?.users) ? payload.users : [];
-  const allowed = await allowedTrainerEmailSet(env);
+  const allowed = allowedTrainerEmails(env);
   return users
-    .filter((user) => allowed.has(normalizeEmail(user.email)))
+    .filter((user) => {
+      const role = explicitRoleFromUser(user);
+      return role === "developer" || role === "trainer" || allowed.has(normalizeEmail(user.email));
+    })
     .map(mapTrainerAccount)
     .sort((a, b) => a.email.localeCompare(b.email));
 }
 
 async function createTrainerAccount(env, body) {
   const input = validateAccountInput(body, { requirePassword: true });
-  const payload = await supabaseAuthAdminJson(env, "/users", {
-    method: "POST",
-    body: JSON.stringify({
-      email: input.email,
-      password: input.password,
-      email_confirm: true,
-      app_metadata: { role: input.role },
-      user_metadata: { name: input.name },
-    }),
-  });
-  return mapTrainerAccount(payload?.user ?? payload);
+  const accounts = await listAllTrainerAccounts(env);
+  assertAccountCapacity(accounts, input.role);
+  const reservationId = crypto.randomUUID();
+  const knownRoleAccountIds = accounts.filter((account) => account.role === input.role).map((account) => account.id);
+  try {
+    await supabaseJson(env, "/rpc/reserve_trainer_account_slot", {
+      method: "POST",
+      body: JSON.stringify({
+        p_role: input.role,
+        p_known_account_ids: knownRoleAccountIds,
+        p_reservation_id: reservationId,
+      }),
+    });
+  } catch (error) {
+    if (error instanceof Error && error.message.includes("ACCOUNT_LIMIT_REACHED")) {
+      throw new ApiError(409, "ACCOUNT_LIMIT_REACHED", `The gym has reached its ${input.role} account limit.`);
+    }
+    throw error;
+  }
+
+  try {
+    const payload = await supabaseAuthAdminJson(env, "/users", {
+      method: "POST",
+      body: JSON.stringify({
+        email: input.email,
+        password: input.password,
+        email_confirm: true,
+        app_metadata: { role: input.role },
+        user_metadata: { name: input.name },
+      }),
+    });
+    await releaseTrainerAccountReservation(env, reservationId);
+    return mapTrainerAccount(payload?.user ?? payload);
+  } catch (error) {
+    // A network/5xx failure may happen after Supabase Auth created the account.
+    // Keep the slot leased in that ambiguous case instead of risking a 3rd owner.
+    if (error instanceof ApiError && error.status >= 400 && error.status < 500) {
+      await releaseTrainerAccountReservation(env, reservationId);
+    }
+    throw error;
+  }
+}
+
+async function releaseTrainerAccountReservation(env, reservationId) {
+  try {
+    await supabaseJson(env, "/rpc/release_trainer_account_slot", {
+      method: "POST",
+      body: JSON.stringify({ p_reservation_id: reservationId }),
+    });
+  } catch {
+    // The reservation has a short expiry lease; account creation still succeeds.
+    logWarn("trainer_account_reservation_release_failed", {});
+  }
 }
 
 async function updateTrainerAccount(env, accountId, body, currentUser) {
   const input = validateAccountInput(body, { requirePassword: false });
-  if (accountId === currentUser.id && input.role !== "developer") {
-    throw new ApiError(400, "CANNOT_DEMOTE_SELF", "You cannot remove your own developer access");
+  const accounts = await listAllTrainerAccounts(env);
+  const existing = accounts.find((account) => account.id === accountId);
+  if (!existing) throw new ApiError(404, "ACCOUNT_NOT_FOUND", "Trainer account not found.");
+  if (input.role !== existing.role) {
+    throw new ApiError(409, "ACCOUNT_ROLE_IMMUTABLE", "Account roles are fixed after creation. Ask the developer to provision the correct role.");
   }
-  const existing = await supabaseAuthAdminJson(env, `/users/${encodeURIComponent(accountId)}`);
-  const existingUser = existing?.user ?? existing ?? {};
+  assertAccountCapacity(accounts, input.role, accountId);
   const update = {
-    app_metadata: { ...(existingUser.app_metadata ?? {}), role: input.role },
-    user_metadata: { ...(existingUser.user_metadata ?? {}), name: input.name },
+    app_metadata: { role: input.role },
+    user_metadata: { name: input.name },
   };
   if (input.email) {
     update.email = input.email;
@@ -933,85 +2190,59 @@ async function deleteTrainerAccount(env, accountId, currentUser) {
   if (accountId === currentUser.id) {
     throw new ApiError(400, "CANNOT_DELETE_SELF", "You cannot delete the account you are currently using");
   }
-  const accounts = await listAllTrainerAccounts(env);
-  const target = accounts.find((account) => account.id === accountId);
-  const developerCount = accounts.filter((account) => account.role === "developer").length;
-  if (target?.role === "developer" && developerCount <= 1) {
-    throw new ApiError(400, "CANNOT_DELETE_LAST_DEVELOPER", "You cannot delete the last developer account");
+  try {
+    const memberships = await listWorkspaceMemberships(env);
+    if (memberships.some((membership) => membership.user_id === accountId) ||
+        memberships.some((membership) => membership.workspace_owner_user_id === accountId)) {
+      throw new ApiError(409, "ACCOUNT_IN_GYM_WORKSPACE", "Unlink or transfer the Fitness World workspace before deleting an owner account.");
+    }
+  } catch (error) {
+    if (error instanceof ApiError && error.code === "ACCOUNT_IN_GYM_WORKSPACE") throw error;
+    // Keep pre-migration developer account management available. Once the
+    // migration is applied, the membership check prevents orphaning shared data.
+  }
+  const ownerFilterValue = `eq.${encodeURIComponent(accountId)}`;
+  const [members, receipts, renewals] = await Promise.all([
+    supabaseJson(env, `/members?select=id&owner_user_id=${ownerFilterValue}&limit=1`),
+    supabaseJson(env, `/payment_receipts?select=id&owner_user_id=${ownerFilterValue}&limit=1`),
+    supabaseJson(env, `/renewal_history?select=id&owner_user_id=${ownerFilterValue}&limit=1`),
+  ]);
+  if (members?.length || receipts?.length || renewals?.length) {
+    throw new ApiError(409, "ACCOUNT_HAS_OWNED_DATA", "Transfer this trainer’s workspace to another account before deleting it.");
   }
   await supabaseAuthAdminJson(env, `/users/${encodeURIComponent(accountId)}`, {
     method: "DELETE",
   });
-  if (target) {
-    await removeExtraTrainerEmail(env, target.email);
-  }
 }
 
-async function teamTargetAccount(env, accountId) {
+async function transferTrainerWorkspace(env, sourceUserId, targetUserId) {
+  if (sourceUserId === targetUserId) {
+    throw new ApiError(400, "INVALID_TRANSFER_TARGET", "Choose a different account to receive this workspace.");
+  }
   const accounts = await listAllTrainerAccounts(env);
-  const target = accounts.find((account) => account.id === accountId);
-  if (!target) {
-    throw new ApiError(404, "ACCOUNT_NOT_FOUND", "Account not found");
+  const sourceExists = accounts.some((account) => account.id === sourceUserId);
+  const targetExists = accounts.some((account) => account.id === targetUserId);
+  if (!sourceExists || !targetExists) {
+    throw new ApiError(404, "TRANSFER_ACCOUNT_NOT_FOUND", "Both trainer accounts must exist before transferring a workspace.");
   }
-  if (target.role !== "trainer") {
-    throw new ApiError(403, "DEVELOPER_ONLY", "Only a developer can change that account");
+  const [sourceWorkspaceOwnerId, targetWorkspaceOwnerId] = await Promise.all([
+    resolveTrainerWorkspaceOwnerId(env, sourceUserId),
+    resolveTrainerWorkspaceOwnerId(env, targetUserId),
+  ]);
+  if (sourceWorkspaceOwnerId === targetWorkspaceOwnerId) {
+    throw new ApiError(409, "WORKSPACE_ALREADY_SHARED", "These accounts already share one gym workspace. Use the workspace link action only to configure the two owners.");
   }
-  return target;
-}
-
-async function listTeamAccounts(env, currentUser) {
-  const accounts = await listTrainerAccounts(env, currentUser);
-  return accounts.filter((account) => account.role === "trainer");
-}
-
-async function createTeamAccount(env, body, currentUser) {
-  const name = requiredString(body.name, "display name");
-  const email = normalizeEmail(body.email);
-  const password = typeof body.password === "string" ? body.password : "";
-  if (!email || !email.includes("@")) {
-    throw new ApiError(400, "INVALID_EMAIL", "Account email is invalid");
-  }
-  if (password.length < 12) {
-    throw new ApiError(400, "WEAK_PASSWORD", "Password must be at least 12 characters");
-  }
-  const account = await createTrainerAccount(env, { email, name, role: "trainer", password });
-  await addExtraTrainerEmail(env, email, normalizeEmail(currentUser?.email));
-  return { ...account, currentUser: account.id === currentUser.id };
-}
-
-async function updateTeamAccount(env, accountId, body, currentUser) {
-  const target = await teamTargetAccount(env, accountId);
-  // Name + password only: trainers can never change emails or roles.
-  const name = body.name !== undefined ? requiredString(body.name, "display name") : target.name;
-  const password = typeof body.password === "string" && body.password.length > 0 ? body.password : undefined;
-  if (password !== undefined && password.length < 12) {
-    throw new ApiError(400, "WEAK_PASSWORD", "Password must be at least 12 characters");
-  }
-  const update = {
-    app_metadata: { role: "trainer" },
-    user_metadata: { name },
+  const result = await supabaseJson(env, "/rpc/transfer_trainer_workspace_atomic", {
+    method: "POST",
+    body: JSON.stringify({ p_source_user_id: sourceUserId, p_target_user_id: targetUserId }),
+  });
+  return {
+    message: "Workspace records transferred successfully.",
+    members: Number(result?.members ?? 0),
+    receipts: Number(result?.receipts ?? 0),
+    renewals: Number(result?.renewals ?? 0),
+    gymClosures: Number(result?.gymClosures ?? 0),
   };
-  if (password !== undefined) {
-    update.password = password;
-  }
-  const payload = await supabaseAuthAdminJson(env, `/users/${encodeURIComponent(accountId)}`, {
-    method: "PUT",
-    body: JSON.stringify(update),
-  });
-  const account = mapTrainerAccount(payload?.user ?? payload);
-  return { ...account, currentUser: account.id === currentUser.id };
-}
-
-async function deleteTeamAccount(env, accountId, currentUser) {
-  if (accountId === currentUser.id) {
-    throw new ApiError(400, "CANNOT_DELETE_SELF", "You cannot delete the account you are currently using");
-  }
-  const target = await teamTargetAccount(env, accountId);
-  await supabaseAuthAdminJson(env, `/users/${encodeURIComponent(accountId)}`, {
-    method: "DELETE",
-  });
-  await removeExtraTrainerEmail(env, target.email);
-  logWarn("team_account_deleted", { email: target.email, by: normalizeEmail(currentUser?.email) });
 }
 
 function validateAccountInput(body, options) {
@@ -1033,6 +2264,16 @@ function validateAccountInput(body, options) {
   return { email, name, role, password };
 }
 
+export function assertAccountCapacity(accounts, role, excludedAccountId) {
+  const limit = ACCOUNT_ROLE_LIMITS.get(role);
+  if (!limit) throw new ApiError(400, "INVALID_ACCOUNT_ROLE", "Account role must be developer or trainer.");
+  const count = accounts.filter((account) => account.id !== excludedAccountId && account.role === role).length;
+  if (count >= limit) {
+    const label = role === "developer" ? "developer" : "owner";
+    throw new ApiError(409, "ACCOUNT_LIMIT_REACHED", `Fitness World supports one developer account and three trainer accounts. The ${label} account limit has been reached.`);
+  }
+}
+
 function mapTrainerAccount(user) {
   const metadata = user?.user_metadata ?? {};
   return {
@@ -1046,146 +2287,45 @@ function mapTrainerAccount(user) {
   };
 }
 
-export function allowedTrainerEmails(env) {
-  // No hardcoded fallback: access comes ONLY from the TRAINER_EMAILS secret.
-  // An empty allowlist locks everyone out (fail closed) with a loud log so a
-  // missing secret is obvious in the worker logs instead of a mystery 403.
+function allowedTrainerEmails(env) {
   const configured = String(env.TRAINER_EMAILS ?? "")
     .split(",")
     .map(normalizeEmail)
     .filter(Boolean);
-  if (configured.length === 0) {
-    logError("trainer_allowlist_empty", new Error("TRAINER_EMAILS is not set: no trainer can log in"));
-  }
   return new Set(configured);
-}
-
-const allowlistCache = { at: 0, set: null };
-
-// Effective allowlist: the TRAINER_EMAILS secret PLUS trainer-added emails
-// stored in system_settings. Cached 60s per isolate; a settings outage falls
-// back to the secret alone (fail closed toward the known-good list).
-async function allowedTrainerEmailSet(env) {
-  const now = Date.now();
-  if (allowlistCache.set && now - allowlistCache.at < 60000) {
-    return allowlistCache.set;
-  }
-  const combined = allowedTrainerEmails(env);
-  try {
-    const settings = await getSystemSettings(env);
-    for (const piece of String(settings.trainer_emails_extra ?? "").split(",")) {
-      const email = normalizeEmail(piece);
-      if (email) combined.add(email);
-    }
-  } catch {
-    // Fall through with the secret list only.
-  }
-  allowlistCache.at = now;
-  allowlistCache.set = combined;
-  return combined;
-}
-
-function bustAllowlistCache() {
-  allowlistCache.at = 0;
-  allowlistCache.set = null;
-}
-
-async function addExtraTrainerEmail(env, email, actorEmail) {
-  const clean = normalizeEmail(email);
-  if (!clean || !clean.includes("@")) {
-    throw new ApiError(400, "INVALID_EMAIL", "Account email is invalid");
-  }
-  const settings = await getSystemSettings(env, { required: true });
-  const current = String(settings.trainer_emails_extra ?? "")
-    .split(",").map(normalizeEmail).filter(Boolean);
-  if (!current.includes(clean)) {
-    current.push(clean);
-    await saveSystemSettings(env, { trainer_emails_extra: current.join(",") });
-  }
-  bustAllowlistCache();
-  logWarn("trainer_allowlist_added", { email: clean, by: actorEmail });
-}
-
-async function removeExtraTrainerEmail(env, email) {
-  const clean = normalizeEmail(email);
-  const settings = await getSystemSettings(env, { required: true });
-  const current = String(settings.trainer_emails_extra ?? "")
-    .split(",").map(normalizeEmail).filter(Boolean);
-  if (current.includes(clean)) {
-    await saveSystemSettings(env, { trainer_emails_extra: current.filter((entry) => entry !== clean).join(",") });
-  }
-  bustAllowlistCache();
 }
 
 function normalizeEmail(email) {
   return typeof email === "string" ? email.trim().toLowerCase() : "";
 }
 
-function rateLimitClientKey(request, scope) {
-  const ip = request.headers.get("cf-connecting-ip") ?? request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? "unknown";
-  return `${scope}:${ip}`;
-}
-
-function applyRateLimitMemory(key, now, windowMs, maxRequests) {
-  const current = rateLimitStore.get(key);
-  if (!current || now > current.resetAt) {
-    rateLimitStore.set(key, { count: 1, resetAt: now + windowMs });
-    cleanupRateLimit(now);
-    return;
-  }
-  current.count += 1;
-  if (current.count > maxRequests) {
-    throw new ApiError(429, "RATE_LIMIT_EXCEEDED", "Too many requests, please try again later");
-  }
-}
-
-// Shared rate limiting via KV when bound (one bucket across all isolates),
-// in-memory fallback otherwise. KV counters are read-modify-write, so a
-// burst of truly concurrent requests can overshoot by a little — acceptable
-// for abuse limiting. Bind with: wrangler kv namespace create RATE_LIMIT_KV
-// + kv_namespaces in wrangler.jsonc.
-let rateLimitKvWarned = false;
-
 export async function applyRateLimit(request, env, scope, windowMs, maxRequests) {
-  const now = Date.now();
-  const key = rateLimitClientKey(request, scope);
-  const kv = env?.RATE_LIMIT_KV;
-  if (!kv || typeof kv.get !== "function") {
-    if (!rateLimitKvWarned) {
-      rateLimitKvWarned = true;
-      logWarn("rate_limit_kv_unbound", { hint: "Bind RATE_LIMIT_KV or limits stay per-isolate" });
-    }
-    applyRateLimitMemory(key, now, windowMs, maxRequests);
-    return;
+  if (!env.RATE_LIMITER) {
+    throw new ApiError(503, "RATE_LIMITER_UNAVAILABLE", "Request protection is temporarily unavailable. Try again shortly.");
   }
-  const windowId = Math.floor(now / windowMs);
-  const kvKey = `rl:${key}:${windowId}`;
+
+  const clientAddress = request.headers.get("cf-connecting-ip") ?? "unknown";
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${scope}:${clientAddress}`));
+  const objectName = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+
   try {
-    const count = (Number(await kv.get(kvKey)) || 0) + 1;
-    if (count > maxRequests) {
-      throw new ApiError(429, "RATE_LIMIT_EXCEEDED", "Too many requests, please try again later");
+    const objectId = env.RATE_LIMITER.idFromName(objectName);
+    const limiter = env.RATE_LIMITER.get(objectId);
+    const response = await limiter.fetch("https://rate-limit.internal/check", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ windowMs, maxRequests }),
+    });
+    if (!response.ok) throw new Error("Rate-limit decision failed");
+    const decision = await safeJson(response);
+    if (typeof decision?.allowed !== "boolean") throw new Error("Rate-limit decision was invalid");
+    if (!decision.allowed) {
+      const retryAfter = Number.isInteger(decision.retryAfterSeconds) ? decision.retryAfterSeconds : 1;
+      throw new ApiError(429, "RATE_LIMIT_EXCEEDED", "Too many requests. Try again after the cooldown.", retryAfter);
     }
-    await kv.put(kvKey, String(count), { expirationTtl: Math.ceil(windowMs / 1000) + 60 });
   } catch (error) {
-    if (error instanceof ApiError) {
-      throw error;
-    }
-    // KV misconfigured or unreachable: degrade to the isolate-local bucket
-    // rather than failing the request.
-    logWarn("rate_limit_kv_fallback", { scope });
-    applyRateLimitMemory(key, now, windowMs, maxRequests);
-  }
-}
-
-function cleanupRateLimit(now) {
-  if (rateLimitStore.size < 500) {
-    return;
-  }
-
-  for (const [key, value] of rateLimitStore.entries()) {
-    if (now > value.resetAt) {
-      rateLimitStore.delete(key);
-    }
+    if (error instanceof ApiError) throw error;
+    throw new ApiError(503, "RATE_LIMITER_UNAVAILABLE", "Request protection is temporarily unavailable. Try again shortly.");
   }
 }
 
@@ -1195,51 +2335,40 @@ async function listMembers(env, user, params) {
   const status = params.get("status");
   const goal = params.get("goal");
   const payment = params.get("payment");
+  const openBalance = params.get("open_balance") === "true";
   const dueSoon = params.get("due_soon") === "true" || params.get("dueSoon") === "true";
   const sort = params.get("sort");
   const page = numberParam(params.get("page"));
   const limit = numberParam(params.get("limit"));
 
   if (search) {
-    // PostgREST filter syntax chars must not reach the query: strip syntax and
-    // escape LIKE wildcards so the term stays a literal match.
-    const clean = search
-      .replace(/[(),.:;]/g, " ")
-      .replace(/[*%\\]/g, "")
-      .trim()
-      .slice(0, 80);
-    if (clean) {
-      restParams.set("or", `(name.ilike.*${clean}*,phone.ilike.*${clean}*,reg_no.ilike.*${clean}*)`);
-    }
+    const clean = search.replace(/[(),]/g, " ").trim();
+    restParams.set("or", `(name.ilike.*${clean}*,phone.ilike.*${clean}*,reg_no.ilike.*${clean}*)`);
   }
-  if (status && status !== "All" && !STATUS_VALUES.has(status)) {
-    throw new ApiError(400, "INVALID_FILTER", `Unknown status filter: ${status}`);
-  }
-  if (goal && goal !== "All Goals" && !GOALS.has(goal)) {
-    throw new ApiError(400, "INVALID_FILTER", `Unknown goal filter: ${goal}`);
-  }
-  if (payment && payment !== "All Payments" && !PAYMENT_STATUSES.has(payment)) {
-    throw new ApiError(400, "INVALID_FILTER", `Unknown payment filter: ${payment}`);
-  }
-  if (status && status !== "All") restParams.set("status", `eq.${status}`);
-  if (goal && goal !== "All Goals") restParams.set("goal", `eq.${goal}`);
-  if (payment && payment !== "All Payments") restParams.set("payment_status", `eq.${payment}`);
+  if (status && status !== "All" && STATUS_VALUES.has(status)) restParams.set("status", `eq.${status}`);
+  if (goal && goal !== "All Goals" && GOALS.has(goal)) restParams.set("goal", `eq.${goal}`);
+  if (payment && payment !== "All Payments" && PAYMENT_STATUSES.has(payment)) restParams.set("payment_status", `eq.${payment}`);
+  if (openBalance) restParams.set("balance_amount", "gt.0");
   if (dueSoon) {
-    // Same 7-day window as the desk's Plans Ending count: one ending-soon number.
     restParams.set("status", "eq.Active");
     restParams.set("membership_due", `gte.${isoDateInTimeZone()}`);
-    restParams.append("membership_due", `lte.${isoDateInTimeZone(addDays(new Date(), 7))}`);
+    restParams.append("membership_due", `lte.${isoDateInTimeZone(addDays(new Date(), 3))}`);
   }
 
-  restParams.set("order", sortOrder(sort));
-  const safeLimit = Math.min(Math.max(limit ?? 50, 1), 200);
-  const safePage = Math.max(page ?? 1, 1);
-  if (params.get("page") !== null || params.get("limit") !== null) {
-    restParams.set("offset", String((safePage - 1) * safeLimit));
-    restParams.set("limit", String(safeLimit));
+  const ordering = sortOrder(sort);
+  restParams.set("order", ordering.split(".")[0] === "id" ? ordering : `${ordering},id.asc`);
+  const hasPagination = params.has("page") || params.has("limit");
+  if (hasPagination && (!page || !limit || limit > 500)) {
+    throw new ApiError(400, "INVALID_PAGINATION", "Page must be positive and limit must be between 1 and 500");
+  }
+  if (page && limit) {
+    restParams.set("offset", String((page - 1) * limit));
+    restParams.set("limit", String(limit));
+    const rows = await supabaseJson(env, `/members?${restParams.toString()}`);
+    return rows.map(mapMember);
   }
 
-  const rows = await supabaseJson(env, `/members?${restParams.toString()}`);
+  const rows = await supabaseJsonAll(env, `/members?${restParams.toString()}`);
   return rows.map(mapMember);
 }
 
@@ -1251,316 +2380,154 @@ async function getMember(env, user, memberId) {
   return mapMember(rows[0]);
 }
 
-export function deriveMembershipStatus(membershipDue, paymentStatus) {
-  const today = isoDateInTimeZone();
-  if (membershipDue < today) {
-    return "Expired";
-  }
-  if (membershipDue === today && (paymentStatus === "Pending" || paymentStatus === "Partially Paid")) {
-    return "Expired";
-  }
-  return "Active";
+async function createMember(env, user, input, signupId) {
+  const [member] = await createMembers(env, user, [input], signupId);
+  return member;
 }
 
-async function findMemberByRequestKey(env, user, clientRequestId) {
-  const params = new URLSearchParams({
-    select: "*",
-    owner_user_id: ownerFilter(user),
-    client_request_id: `eq.${clientRequestId}`,
-    limit: "1",
-  });
-  const rows = await supabaseJson(env, `/members?${params.toString()}`);
-  return rows?.[0] ? mapMember(rows[0]) : null;
-}
-
-const memberKeyProbe = { checkedAt: 0, available: false };
-
-async function memberKeyAvailable(env) {
-  const now = Date.now();
-  if (now - memberKeyProbe.checkedAt < 5 * 60 * 1000) {
-    return memberKeyProbe.available;
-  }
-  try {
-    await supabaseJson(env, "/members?select=client_request_id&limit=1");
-    memberKeyProbe.checkedAt = now;
-    memberKeyProbe.available = true;
-    return true;
-  } catch {
-    memberKeyProbe.checkedAt = now;
-    memberKeyProbe.available = false;
-    return false;
-  }
-}
-
-// Join cash gets a real receipt row (paid on join day), so collection
-// history never depends on the member row alone. Keyed so a retried create
-// completes a missing receipt instead of duplicating one.
-async function ensureJoinReceipt(env, user, memberRow, input) {
-  if (!(input.partialPaidAmount > 0)) {
-    return;
-  }
-  const joinCollected = input.paymentStatus === "Paid"
-    ? moneyNum(input.feesAmount)
-    : Math.min(moneyNum(input.partialPaidAmount), moneyNum(input.feesAmount));
-  if (joinCollected <= 0) {
-    return;
-  }
-  const bucketsOn = await bucketColumnsAvailable(env);
-  const keyOn = input.clientRequestId && await idempotencyAvailable(env, "payment_receipts");
-  const joinKey = keyOn ? `join:${input.clientRequestId}` : null;
-  if (joinKey) {
-    try {
-      if (await findReceiptByRequestKey(env, user, memberRow.id, joinKey)) {
-        if (bucketsOn && moneyNum(memberRow.totalCollected) <= 0) {
-          await supabaseJson(env, `/members?id=eq.${encodeURIComponent(memberRow.id)}&select=id`, {
-            method: "PATCH",
-            body: JSON.stringify({ total_collected: joinCollected }),
-          });
-          memberRow.totalCollected = joinCollected;
-        }
-        return;
-      }
-    } catch {
-      // Lookup failed: fall through and attempt the insert (409-safe).
-    }
-  }
-  try {
-    await supabaseJson(env, "/payment_receipts?select=id", {
-      method: "POST",
-      body: JSON.stringify({
-        member_id: memberRow.id,
-        owner_user_id: user.id,
-        receipt_no: generateReceiptNo(new Date(`${input.joinDate}T00:00:00Z`)),
-        paid_on: input.joinDate,
-        amount: joinCollected,
-        method: input.method ?? "Cash",
-        note: `Join payment: ${input.planType} plan`,
-        ...(bucketsOn ? { arrears_applied: 0, cycle_applied: joinCollected, advance_applied: 0 } : {}),
-        ...(joinKey ? { client_request_id: joinKey } : {}),
-      }),
-    });
-  } catch (error) {
-    if (!(joinKey && isUniqueViolation(error) && /client_request_id/.test(error.message))) {
-      logError("join_receipt_create_failed", error, { memberId: memberRow.id });
-      return;
-    }
-  }
-  if (bucketsOn) {
-    try {
-      await supabaseJson(env, `/members?id=eq.${encodeURIComponent(memberRow.id)}&select=id`, {
-        method: "PATCH",
-        body: JSON.stringify({ total_collected: joinCollected }),
-      });
-      memberRow.totalCollected = joinCollected;
-    } catch (error) {
-      logError("join_total_backfill_failed", error, { memberId: memberRow.id });
-    }
-  }
-}
-
-async function createMember(env, user, input) {
-  const keyOn = input.clientRequestId && await memberKeyAvailable(env);
-  if (keyOn) {
-    const prior = await findMemberByRequestKey(env, user, input.clientRequestId);
-    if (prior) {
-      await ensureJoinReceipt(env, user, prior, input);
-      return { member: prior, isNew: false };
-    }
-  }
+async function createMembers(env, user, inputs, signupId) {
+  const normalizedInputs = inputs.map(normalizeMemberPayment);
   let rows;
   try {
-    rows = await supabaseJson(env, "/members?select=*", {
+    rows = await supabaseJson(env, "/rpc/create_members_idempotent", {
       method: "POST",
-      headers: { Prefer: "return=representation" },
       body: JSON.stringify({
-        ...memberInputToDb(input),
-        owner_user_id: user.id,
-        status: deriveMembershipStatus(input.membershipDue, input.paymentStatus),
-        ...(keyOn ? { client_request_id: input.clientRequestId } : {}),
+        p_owner_user_id: workspaceOwnerId(user),
+        p_members: normalizedInputs.map((input) => ({
+          ...memberInputToDb(input),
+          initial_payment_method: input.initialPaymentMethod || "Cash",
+          status: membershipStatusForDates(input.membershipDue, input.paymentStatus, undefined, input.membershipStart),
+        })),
+        p_paid_on: isoDateInTimeZone(),
+        p_receipt_nos: normalizedInputs.map((input) => input.partialPaidAmount > 0 ? generateReceiptNo() : null),
+        p_request_id: signupId,
       }),
     });
   } catch (error) {
-    if (keyOn && isUniqueViolation(error) && /client_request_id/.test(error.message)) {
-      const prior = await findMemberByRequestKey(env, user, input.clientRequestId);
-      if (prior) {
-        await ensureJoinReceipt(env, user, prior, input);
-        return { member: prior, isNew: false };
-      }
+    if (error instanceof Error && /MEMBER_SIGNUP_(REQUEST_REUSED|ALREADY_PROCESSED)/.test(error.message)) {
+      throw new ApiError(409, "MEMBER_SIGNUP_ALREADY_PROCESSED", "This signup was already processed. Check the member list before submitting again.");
     }
     throw error;
   }
-  const created = mapMember(rows[0]);
-  await ensureJoinReceipt(env, user, created, input);
-  return { member: created, isNew: true };
+  if (!Array.isArray(rows) || rows.length !== inputs.length) {
+    throw new ApiError(500, "MEMBERS_CREATE_FAILED", "The member signup could not be confirmed.");
+  }
+  return rows.map(mapMember);
 }
 
 async function updateMember(env, user, memberId, input) {
-  const current = await getMember(env, user, memberId);
-  const keepStatus = current.status === "Suspended" || current.status === "Deleted";
-  const dueChanged = current.membershipDue !== input.membershipDue;
-  // Editing details must never drop old dues: the sheet only knows the cycle
-  // figures, so the balance is re-derived here with the stored arrears, and a
-  // Paid mark with dues outstanding is corrected to Partially Paid.
-  const editArrears = moneyNum(current.arrearsAmount);
-  const editPartial = Math.min(moneyNum(input.partialPaidAmount), moneyNum(input.feesAmount));
-  // Lowering paid below saved bills would silently desync the ledger: the
-  // correction path is deleting the wrong bill, not editing around it.
-  const receiptedCycle = await paymentReceiptCycleTotal(env, user, memberId, current.membershipStart);
-  if (editPartial < receiptedCycle) {
-    throw new ApiError(400, "RECEIPTS_EXCEED_PAID", `Rs.${receiptedCycle} is already in saved bills — delete the wrong bill first, then edit.`);
-  }
-  const editBalance = editArrears + Math.max(moneyNum(input.feesAmount) - editPartial, 0);
-  const editStatus = editBalance > 0 && input.paymentStatus === "Paid" ? "Partially Paid" : input.paymentStatus;
-  const rows = await supabaseJson(env, `/members?id=eq.${encodeURIComponent(memberId)}&owner_user_id=${ownerFilter(user)}&select=*`, {
+  const rows = await supabaseJson(env, `/members?id=eq.${encodeURIComponent(memberId)}&owner_user_id=${ownerFilter(user)}&status=neq.Deleted&select=*`, {
     method: "PATCH",
     headers: { Prefer: "return=representation" },
-    body: JSON.stringify({
-      ...memberInputToDb(input),
-      partial_paid_amount: editPartial,
-      balance_amount: editBalance,
-      payment_status: editStatus,
-      status: keepStatus ? current.status : deriveMembershipStatus(input.membershipDue, editStatus),
-      // The DB trigger resets sms_sent_3days on due change; winback needs the same.
-      ...(dueChanged ? { sms_sent_winback: false } : {}),
-    }),
+    body: JSON.stringify(memberProfileToDb(input)),
   });
-  if (!rows[0]) throw new ApiError(404, "MEMBER_NOT_FOUND", "Member not found");
-  const updated = mapMember(rows[0]);
-  // A raised cycle-paid figure is newly recorded cash: without a receipt it
-  // stays invisible to every collection report.
-  const editCash = editPartial - moneyNum(current.partialPaidAmount);
-  if (editCash > 0) {
-    await ensureEditReceipt(env, user, updated, input, editCash);
+  if (!rows[0]) {
+    const current = await getMember(env, user, memberId);
+    if (current.status === "Deleted") throw new ApiError(409, "MEMBER_DELETED", "Deleted members can’t be edited");
+    throw new ApiError(404, "MEMBER_NOT_FOUND", "Member not found");
   }
-  return updated;
+  return mapMember(rows[0]);
 }
 
-async function ensureEditReceipt(env, user, memberRow, input, delta) {
-  const bucketsOn = await bucketColumnsAvailable(env);
-  // Deterministic key from the resulting figures: a retried or double-tapped
-  // identical save replays the same key instead of double-recording cash.
-  // (Concurrent *different* edits are genuinely two operations.)
-  const editKey = (await idempotencyAvailable(env, "payment_receipts"))
-    ? `edit:${memberRow.id}:${moneyNum(memberRow.feesAmount)}:${moneyNum(memberRow.partialPaidAmount)}:${moneyNum(memberRow.balanceAmount)}`
-    : null;
-  try {
-    if (editKey && (await findReceiptByRequestKey(env, user, memberRow.id, editKey))) {
-      const fresh = await getMember(env, user, memberRow.id);
-      const expected = moneyNum(memberRow.totalCollected) + delta;
-      if (moneyNum(fresh.totalCollected) < expected) {
-        await supabaseJson(env, `/members?id=eq.${encodeURIComponent(memberRow.id)}&select=id`, {
-          method: "PATCH",
-          body: JSON.stringify({ total_collected: expected }),
-        });
-        memberRow.totalCollected = expected;
-      }
-      return;
-    }
-  } catch (error) {
-    if (error instanceof ApiError && error.status !== 404) {
-      logError("edit_receipt_lookup_failed", error, { memberId: memberRow.id });
-    }
-    // Lookup failed: fall through and attempt the insert (409-safe).
-  }
-  try {
-    await supabaseJson(env, "/payment_receipts?select=id", {
-      method: "POST",
-      body: JSON.stringify({
-        member_id: memberRow.id,
-        owner_user_id: user.id,
-        receipt_no: generateReceiptNo(),
-        paid_on: isoDateInTimeZone(),
-        amount: delta,
-        method: input.method ?? "Cash",
-        note: `Payment recorded: ${input.planType} plan`,
-        ...(bucketsOn ? { arrears_applied: 0, cycle_applied: delta, advance_applied: 0 } : {}),
-        ...(editKey ? { client_request_id: editKey } : {}),
-      }),
-    });
-  } catch (error) {
-    if (editKey && isUniqueViolation(error) && /client_request_id/.test(error.message)) {
-      return;
-    }
-    logError("edit_receipt_create_failed", error, { memberId: memberRow.id });
-    return;
-  }
-  if (bucketsOn) {
-    try {
-      const total = moneyNum(memberRow.totalCollected) + delta;
-      await supabaseJson(env, `/members?id=eq.${encodeURIComponent(memberRow.id)}&select=id`, {
-        method: "PATCH",
-        body: JSON.stringify({ total_collected: total }),
-      });
-      memberRow.totalCollected = total;
-    } catch (error) {
-      logError("edit_total_backfill_failed", error, { memberId: memberRow.id });
-    }
-  }
+async function updatePayment(env, user, memberId, paymentStatus) {
+  void env;
+  void user;
+  void memberId;
+  void paymentStatus;
+  throw new ApiError(409, "PAYMENT_STATUS_DERIVED", "Payment status follows recorded receipts. Record a receipt to update the balance.");
 }
 
-function pageParams(params, fallbackLimit = 1000, maxLimit = 5000) {
-  const limit = Math.min(numberParam(params.get("limit")) ?? fallbackLimit, maxLimit);
-  const offset = numberParam(params.get("offset")) ?? 0;
-  return { limit, offset };
-}
-
-function applyPaging(params, restParams, fallbackLimit = 1000, maxLimit = 5000) {
-  const { limit, offset } = pageParams(params, fallbackLimit, maxLimit);
-  restParams.set("limit", String(limit));
-  if (offset > 0) {
-    restParams.set("offset", String(offset));
-  }
-}
-
-async function listAllPaymentReceipts(env, user, params = new URLSearchParams()) {
-  const restParams = new URLSearchParams({
+async function listAllPaymentReceipts(env, user) {
+  const params = new URLSearchParams({
     select: "*",
     owner_user_id: ownerFilter(user),
-    order: "paid_on.desc,created_at.desc",
+    order: "paid_on.desc,created_at.desc,id.asc",
   });
-  applyPaging(params, restParams);
-  const rows = await supabaseJson(env, `/payment_receipts?${restParams.toString()}`);
+  const rows = await supabaseJsonAll(env, `/payment_receipts?${params.toString()}`);
   return rows.map(mapPaymentReceipt);
 }
 
-async function listAllRenewalHistory(env, user, params = new URLSearchParams()) {
-  const restParams = new URLSearchParams({
+async function listAllRenewalHistory(env, user) {
+  const params = new URLSearchParams({
     select: "*",
     owner_user_id: ownerFilter(user),
-    order: "renewed_on.desc,created_at.desc",
+    order: "renewed_on.desc,created_at.desc,id.asc",
   });
-  applyPaging(params, restParams);
-  const rows = await supabaseJson(env, `/renewal_history?${restParams.toString()}`);
+  const rows = await supabaseJsonAll(env, `/renewal_history?${params.toString()}`);
   return rows.map(mapRenewalHistory);
 }
 
-async function listAllAttendance(env, user, params = new URLSearchParams()) {
-  const restParams = new URLSearchParams({
+async function listAllAttendance(env, user) {
+  const params = new URLSearchParams({
     select: "*,members!inner(owner_user_id)",
     "members.owner_user_id": ownerFilter(user),
-    order: "visit_date.desc",
+    order: "visit_date.desc,id.asc",
   });
-  applyPaging(params, restParams);
-  const rows = await supabaseJson(env, `/attendance?${restParams.toString()}`);
+  const rows = await supabaseJsonAll(env, `/attendance?${params.toString()}`);
   return rows.map(mapAttendance);
+}
+
+async function listLatestAttendance(env, user) {
+  const params = new URLSearchParams({
+    select: "id,member_id,visit_date,weight_kg,created_at,owner_user_id",
+    owner_user_id: ownerFilter(user),
+    order: "member_id.asc",
+  });
+  const rows = await supabaseJsonAll(env, `/member_latest_attendance?${params.toString()}`);
+  return rows.map(mapAttendance);
+}
+
+async function listGymClosures(env, user) {
+  const params = new URLSearchParams({
+    select: "id,closure_date,name,created_at",
+    owner_user_id: ownerFilter(user),
+    order: "closure_date.asc,id.asc",
+  });
+  const rows = await supabaseJsonAll(env, `/gym_closures?${params.toString()}`);
+  return rows.map((row) => ({ id: row.id, closureDate: row.closure_date, name: row.name, createdAt: row.created_at }));
+}
+
+async function createGymClosure(env, user, input) {
+  try {
+    const rows = await supabaseJson(env, "/gym_closures", {
+      method: "POST",
+      headers: { Prefer: "return=representation" },
+      body: JSON.stringify({ owner_user_id: workspaceOwnerId(user), closure_date: input.closureDate, name: input.name }),
+    });
+    if (!rows?.[0]) throw new ApiError(500, "GYM_CLOSURE_CREATE_FAILED", "Unable to save this gym closure");
+    const row = rows[0];
+    return { id: row.id, closureDate: row.closure_date, name: row.name, createdAt: row.created_at };
+  } catch (error) {
+    if (error instanceof ApiError && error.code === "23505") {
+      throw new ApiError(409, "GYM_CLOSURE_EXISTS", "A closure is already set for this date.");
+    }
+    throw error;
+  }
+}
+
+async function deleteGymClosure(env, user, closureId) {
+  const params = new URLSearchParams({
+    id: `eq.${closureId}`,
+    owner_user_id: ownerFilter(user),
+    select: "id",
+  });
+  const rows = await supabaseJson(env, `/gym_closures?${params.toString()}`, {
+    method: "DELETE",
+    headers: { Prefer: "return=representation" },
+  });
+  if (!rows?.[0]) throw new ApiError(404, "GYM_CLOSURE_NOT_FOUND", "Gym closure not found.");
 }
 
 async function listPaymentReceipts(env, user, memberId) {
   await getMember(env, user, memberId);
   const params = new URLSearchParams({
-    select: "*",
+    select: "*,payment_receipt_deliveries(status,last_error_code),payment_receipt_channel_deliveries(channel,status,last_error_code)",
     member_id: `eq.${memberId}`,
     owner_user_id: ownerFilter(user),
-    order: "paid_on.desc,created_at.desc",
+    order: "paid_on.desc,created_at.desc,id.asc",
   });
-  const rows = await supabaseJson(env, `/payment_receipts?${params.toString()}`);
-  const receipts = rows.map(mapPaymentReceipt);
-  const delivery = await receiptDeliveryByMember(env, memberId);
-  for (const receipt of receipts) {
-    const slot = delivery.get(receipt.receiptNo);
-    if (slot) receipt.delivery = slot;
-  }
-  return receipts;
+  const rows = await supabaseJsonAll(env, `/payment_receipts?${params.toString()}`);
+  return rows.map(mapPaymentReceipt);
 }
 
 async function listRenewalHistory(env, user, memberId) {
@@ -1569,663 +2536,286 @@ async function listRenewalHistory(env, user, memberId) {
     select: "*",
     member_id: `eq.${memberId}`,
     owner_user_id: ownerFilter(user),
-    order: "renewed_on.desc,created_at.desc",
+    order: "renewed_on.desc,created_at.desc,id.asc",
   });
-  const rows = await supabaseJson(env, `/renewal_history?${params.toString()}`);
+  const rows = await supabaseJsonAll(env, `/renewal_history?${params.toString()}`);
   return rows.map(mapRenewalHistory);
 }
 
-async function paymentReceiptTotal(env, user, memberId, membershipStart) {
-  const params = new URLSearchParams({
-    select: "amount",
-    member_id: `eq.${memberId}`,
-    owner_user_id: ownerFilter(user),
+async function getMemberNotificationHistory(env, user, memberId) {
+  await getMember(env, user, memberId);
+  const rows = await supabaseJson(env, "/rpc/member_notification_history", {
+    method: "POST",
+    body: JSON.stringify({
+      p_workspace_owner_user_id: workspaceOwnerId(user),
+      p_member_id: memberId,
+    }),
   });
-  if (membershipStart) {
-    // Creation date, not the editable paid-on: backdated bills still count.
-    params.set("created_at", `gte.${membershipStart}`);
-  }
-  const rows = await supabaseJson(env, `/payment_receipts?${params.toString()}`);
-  return rows.reduce((sum, row) => sum + Number(row.amount || 0), 0);
+  return Array.isArray(rows) ? rows : [];
 }
 
-// Cycle-paid cash already in saved bills: the floor an edit may not go under.
-// Scoped by creation date so backdated bills still count.
-async function paymentReceiptCycleTotal(env, user, memberId, membershipStart) {
-  const params = new URLSearchParams({
-    select: "amount,cycle_applied",
-    member_id: `eq.${memberId}`,
-    owner_user_id: ownerFilter(user),
-  });
-  if (membershipStart) {
-    params.set("created_at", `gte.${membershipStart}`);
+async function receiveIncomingPaymentClaim(env, body, ctx) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new ApiError(400, "INVALID_INCOMING_PAYMENT_CLAIM", "The WhatsApp message could not be read safely.");
   }
-  const rows = await supabaseJson(env, `/payment_receipts?${params.toString()}`);
-  return (rows ?? []).reduce(
-    (sum, row) => sum + (row.cycle_applied === null || row.cycle_applied === undefined ? Number(row.amount || 0) : Number(row.cycle_applied || 0)),
-    0,
-  );
+  const ownerUserId = typeof env.GYM_WORKSPACE_OWNER_USER_ID === "string" ? env.GYM_WORKSPACE_OWNER_USER_ID : "";
+  if (!UUID_RE.test(ownerUserId)) {
+    throw new ApiError(503, "PAYMENT_CLAIM_OWNER_NOT_CONFIGURED", "The gym owner workspace is not configured for incoming WhatsApp claims.");
+  }
+  const providerMessageId = typeof body.providerMessageId === "string" ? body.providerMessageId.trim() : "";
+  const senderPhone = typeof body.senderPhone === "string" ? body.senderPhone.replace(/\D/g, "") : "";
+  const message = typeof body.message === "string" ? body.message.trim() : "";
+  const receivedAt = typeof body.receivedAt === "string" ? new Date(body.receivedAt) : new Date();
+  if (!providerMessageId || providerMessageId.length > 200 || !/^\d{10,15}$/.test(senderPhone) ||
+      !message || message.length > 800 || !Number.isFinite(receivedAt.getTime())) {
+    throw new ApiError(400, "INVALID_INCOMING_PAYMENT_CLAIM", "The WhatsApp message could not be read safely.");
+  }
+  // Only the trainer link handshake is handled from chat. Payment remains a
+  // manual GymOS action, so a trainer message cannot create a receipt.
+  if (/^FW\s+LINK\b/i.test(message)) {
+    return receiveTrainerWhatsAppReply(env, { senderPhone, message, receivedAt: receivedAt.toISOString() }, ctx);
+  }
+  if (/^FW\s+(?:PAID|DUE)\b/i.test(message)) {
+    return { accepted: false, reason: "trainer_payment_commands_disabled" };
+  }
+  if (!isPaymentClaimMessage(message)) return { accepted: false, reason: "not_a_payment_claim" };
+
+  const result = await supabaseJson(env, "/rpc/receive_whatsapp_payment_claim", {
+    method: "POST",
+    body: JSON.stringify({
+      p_workspace_owner_user_id: ownerUserId,
+      p_provider_message_id: providerMessageId,
+      p_sender_phone: senderPhone,
+      p_message_excerpt: message,
+      p_received_at: receivedAt.toISOString(),
+    }),
+  });
+  return { accepted: true, duplicate: result?.duplicate === true };
 }
 
-function reverseReceiptBuckets(member, receipt) {
-  const arrearsApplied = moneyNum(receipt.arrears_applied);
-  // Pre-bucket bills stored no split: the whole amount paid the cycle.
-  const cycleApplied = receipt.cycle_applied === null || receipt.cycle_applied === undefined ? moneyNum(receipt.amount) : moneyNum(receipt.cycle_applied);
-  const advanceApplied = moneyNum(receipt.advance_applied);
-  const partial = Math.max(moneyNum(member.partialPaidAmount) - cycleApplied, 0);
-  const arrears = moneyNum(member.arrearsAmount) + arrearsApplied;
-  const advance = Math.max(moneyNum(member.advanceAmount) - advanceApplied, 0);
+export function isPaymentClaimMessage(message) {
+  const normalized = String(message ?? "").toLocaleLowerCase("ta-IN");
+  return /\b(paid|payment\s+(?:done|sent|complete|completed)|i\s+(?:have\s+)?paid|amount\s+sent|upi\s+sent)\b/.test(normalized) ||
+    /(பணம்\s*(?:கட்டினேன்|செலுத்தினேன்|அனுப்பிட்டேன்|அனுப்பினேன்)|பே\s*பண்ணிட்டேன்)/.test(normalized);
+}
+
+function constantTimeSecretMatches(provided, expected) {
+  if (typeof provided !== "string" || typeof expected !== "string" || expected.length < 32 || provided.length > 512) return false;
+  const maxLength = Math.max(provided.length, expected.length);
+  let difference = provided.length ^ expected.length;
+  for (let index = 0; index < maxLength; index += 1) {
+    difference |= (provided.charCodeAt(index) || 0) ^ (expected.charCodeAt(index) || 0);
+  }
+  return difference === 0;
+}
+
+function parseClaimAmount(value) {
+  const amount = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(amount) || amount < 1 || amount > 1_000_000 || Math.round(amount * 100) !== amount * 100) {
+    throw new ApiError(400, "INVALID_PAYMENT_AMOUNT", "Enter a verified payment amount up to ₹10,00,000 with at most two decimal places.");
+  }
+  return amount;
+}
+
+function parseClaimDate(value) {
+  if (typeof value !== "string" || !ISO_DATE_RE.test(value)) throw new ApiError(400, "INVALID_PAYMENT_DATE", "Choose the date you verified the payment.");
+  const date = new Date(`${value}T12:00:00.000Z`);
+  if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== value || value > isoDateInTimeZone()) {
+    throw new ApiError(400, "INVALID_PAYMENT_DATE", "Payment date must be a real date that is not in the future.");
+  }
+  return value;
+}
+
+function parseClaimNote(value) {
+  if (typeof value !== "string" || value.length > 180) throw new ApiError(400, "INVALID_PAYMENT_NOTE", "Payment note must be 180 characters or fewer.");
+  return value.trim() || null;
+}
+
+function mapPaymentClaim(row) {
   return {
-    partial_paid_amount: partial,
-    arrears_amount: arrears,
-    advance_amount: advance,
-    total_collected: Math.max(moneyNum(member.totalCollected) - moneyNum(receipt.amount), 0),
-    balance_amount: arrears + Math.max(moneyNum(member.feesAmount) - partial, 0),
-    payment_status: statusFromBuckets(member.feesAmount, partial, arrears, advance),
+    id: row.id,
+    providerMessageId: row.provider_message_id,
+    senderPhone: row.sender_phone,
+    memberId: row.member_id ?? null,
+    matchStatus: row.match_status,
+    message: row.message_excerpt,
+    receivedAt: row.received_at,
+    status: row.status,
+    memberName: row.member_name ?? null,
+    memberRegNo: row.member_reg_no ?? null,
+    memberBalance: Number(row.member_balance ?? 0),
   };
 }
 
-// Correction path for a wrong bill: exact reversal of its bucket application.
-// Delivery logs stay as history. Reversing a bill whose money a later renewal
-// consumed is approximate by design (floors at zero).
-async function deletePaymentReceipt(env, user, memberId, receiptId) {
-  const found = await supabaseJson(
-    env,
-    `/payment_receipts?id=eq.${encodeURIComponent(receiptId)}&member_id=eq.${encodeURIComponent(memberId)}&owner_user_id=${ownerFilter(user)}&select=*`,
-  );
-  if (!found[0]) throw new ApiError(404, "RECEIPT_NOT_FOUND", "Receipt not found");
-  const member = await getMember(env, user, memberId);
-  const bucketsOn = await bucketColumnsAvailable(env);
-  const next = reverseReceiptBuckets(member, found[0]);
-  const patch = bucketsOn
-    ? next
-    : {
-        partial_paid_amount: next.partial_paid_amount,
-        total_collected: next.total_collected,
-        balance_amount: next.balance_amount,
-        payment_status: next.payment_status,
-      };
-  const snapshot = {
-    partial_paid_amount: moneyNum(member.partialPaidAmount),
-    arrears_amount: moneyNum(member.arrearsAmount),
-    advance_amount: moneyNum(member.advanceAmount),
-    total_collected: moneyNum(member.totalCollected),
-    balance_amount: moneyNum(member.balanceAmount),
-    payment_status: member.paymentStatus,
-  };
-  const updated = await supabaseJson(env, `/members?id=eq.${encodeURIComponent(memberId)}&owner_user_id=${ownerFilter(user)}&select=*`, {
-    method: "PATCH",
-    headers: { Prefer: "return=representation" },
-    body: JSON.stringify(patch),
-  });
-  if (!updated[0]) throw new ApiError(404, "MEMBER_NOT_FOUND", "Member not found");
-  try {
-    await supabaseJson(env, `/payment_receipts?id=eq.${encodeURIComponent(receiptId)}&owner_user_id=${ownerFilter(user)}`, {
-      method: "DELETE",
-    });
-  } catch (error) {
-    try {
-      await supabaseJson(env, `/members?id=eq.${encodeURIComponent(memberId)}&owner_user_id=${ownerFilter(user)}&select=id`, {
-        method: "PATCH",
-        body: JSON.stringify(bucketsOn ? snapshot : { partial_paid_amount: snapshot.partial_paid_amount, total_collected: snapshot.total_collected, balance_amount: snapshot.balance_amount, payment_status: snapshot.payment_status }),
-      });
-    } catch {
-      // Compensation is best-effort; the original error below is the truth.
-    }
-    throw error;
+function validateOwnerReportSettings(body) {
+  const monthlyReportEnabled = optionalBoolean(body.monthlyReportEnabled, "monthlyReportEnabled");
+  return { monthlyReportEnabled };
+}
+
+async function getOwnerReportSettings(env, user) {
+  const ownerUserId = workspaceOwnerId(user);
+  const rows = await supabaseJson(env, `/gym_owner_report_settings?select=monthly_report_enabled,email_enabled,whatsapp_enabled,whatsapp_recipient,updated_at&workspace_owner_user_id=eq.${encodeURIComponent(ownerUserId)}&limit=1`);
+  const row = rows?.[0] ?? {};
+  const ownerEmails = await listOwnerEmailsForWorkspace(env, ownerUserId);
+  const reports = await supabaseJson(env, `/gym_owner_monthly_reports?select=id,period_start,created_at&workspace_owner_user_id=eq.${encodeURIComponent(ownerUserId)}&order=period_start.desc&limit=1`);
+  let lastReport = null;
+  if (reports?.[0]) {
+    const report = reports[0];
+    const deliveries = await supabaseJson(env, `/gym_owner_report_deliveries?select=status&report_id=eq.${encodeURIComponent(report.id)}`);
+    const statuses = Array.isArray(deliveries) ? deliveries.map((delivery) => delivery.status) : [];
+    lastReport = {
+      periodStart: report.period_start,
+      createdAt: report.created_at,
+      sent: statuses.filter((status) => status === "sent").length,
+      pending: statuses.filter((status) => status === "pending" || status === "sending").length,
+      failed: statuses.filter((status) => status === "failed").length,
+      unknown: statuses.filter((status) => status === "unknown").length,
+    };
   }
-  return mapMember(updated[0]);
+  return {
+    monthlyReportEnabled: row.monthly_report_enabled ?? false,
+    emailEnabled: false,
+    whatsappEnabled: true,
+    whatsappRecipient: "",
+    ownerEmails,
+    emailConfigured: false,
+    schedule: "Last day of each month at 9:00 AM India time",
+    lastReport,
+  };
 }
 
-async function findReceiptByRequestKey(env, user, memberId, clientRequestId) {
-  const params = new URLSearchParams({
-    select: "*",
-    member_id: `eq.${memberId}`,
-    owner_user_id: ownerFilter(user),
-    client_request_id: `eq.${clientRequestId}`,
-    limit: "1",
-  });
-  const rows = await supabaseJson(env, `/payment_receipts?${params.toString()}`);
-  return rows?.[0] ? mapPaymentReceipt(rows[0]) : null;
+async function listOwnerEmailsForWorkspace(env, workspaceOwnerUserId) {
+  const accounts = (await listAllTrainerAccounts(env)).filter((account) => account.role === "trainer");
+  let memberships = [];
+  try {
+    memberships = await listWorkspaceMemberships(env);
+  } catch {
+    // Before the workspace migration, the signed-in owner is still the only recipient.
+  }
+  const ownerByUserId = new Map(memberships.map((membership) => [membership.user_id, membership.workspace_owner_user_id]));
+  return [...new Set(accounts
+    .filter((account) => account.id === workspaceOwnerUserId || ownerByUserId.get(account.id) === workspaceOwnerUserId)
+    .map((account) => normalizeEmail(account.email))
+    .filter(Boolean))].sort();
+}
+
+async function listVerifiedTrainerWhatsAppPhones(env, workspaceOwnerUserId) {
+  const memberships = await listWorkspaceMemberships(env);
+  const trainerIds = memberships
+    .filter((membership) => membership.workspace_owner_user_id === workspaceOwnerUserId)
+    .map((membership) => membership.user_id);
+  if (!trainerIds.includes(workspaceOwnerUserId)) trainerIds.push(workspaceOwnerUserId);
+  const ids = trainerIds.filter((id) => /^[0-9a-f-]{36}$/i.test(id));
+  if (!ids.length) return [];
+  const rows = await supabaseJsonAll(env,
+    `/trainer_whatsapp_followup_settings?select=trainer_id,phone&verified_at=not.is.null&trainer_id=in.(${ids.join(",")})`);
+  return [...new Set(rows
+    .filter((row) => ids.includes(row.trainer_id) && /^91[6-9]\d{9}$/.test(row.phone))
+    .map((row) => `+${row.phone}`))].sort();
 }
 
 async function createPaymentReceipt(env, user, memberId, input) {
-  const member = await getMember(env, user, memberId);
-  assertNotDeleted(member);
-  // Idempotency first: a retried POST returns the first receipt instead of
-  // double-charging. No receipt SMS is re-sent for the replay.
-  const dedupOn = input.clientRequestId && await idempotencyAvailable(env, "payment_receipts");
-  if (dedupOn) {
-    const prior = await findReceiptByRequestKey(env, user, memberId, input.clientRequestId);
-    if (prior) {
-      return { receipt: prior, member, receiptSms: undefined, duplicate: true };
-    }
-  }
-  const bucketsOn = await bucketColumnsAvailable(env);
-  // Pure computation from a member snapshot, so a lost race can recompute
-  // from a fresh snapshot instead of overwriting a concurrent payment.
-  async function computeReceiptCalc(current) {
-    if (bucketsOn) {
-      const buckets = memberBuckets(current);
-      const amount = moneyNum(input.amount);
-      if (amount <= 0) {
-        throw new ApiError(400, "INVALID_PAYMENT_AMOUNT", "Enter a valid payment amount.");
-      }
-      const alloc = allocateMoney(buckets.arrears, buckets.fees, buckets.partial, amount);
-      const next = {
-        arrearsAmount: Math.max(buckets.arrears - alloc.arrearsApplied, 0),
-        partialPaidAmount: buckets.partial + alloc.cycleApplied,
-        advanceAmount: buckets.advance + alloc.advanceApplied,
-      };
-      next.balanceAmount = next.arrearsAmount + Math.max(buckets.fees - next.partialPaidAmount, 0);
-      next.totalCollected = moneyNum(current.totalCollected) + alloc.total;
-      next.paymentStatus = statusFromBuckets(buckets.fees, next.partialPaidAmount, next.arrearsAmount, next.advanceAmount);
-      return { allocation: alloc, applied: next, legacyCollected: 0 };
-    }
-    const existingReceiptTotal = await paymentReceiptTotal(env, user, memberId, current.membershipStart);
-    const legacyCollectedAmount = Math.max(0, Math.min(current.partialPaidAmount - existingReceiptTotal, current.feesAmount));
-    const collectedBeforeReceipt = legacyCollectedAmount + existingReceiptTotal;
-    const currentBalance = Math.max(current.feesAmount - collectedBeforeReceipt, 0);
-    if (current.feesAmount <= 0) {
-      throw new ApiError(400, "PAYMENT_NOT_REQUIRED", "This member has no fees to collect");
-    }
-    if (currentBalance <= 0) {
-      throw new ApiError(400, "PAYMENT_ALREADY_SETTLED", "This member has no pending balance");
-    }
-    if (input.amount > currentBalance) {
-      throw new ApiError(400, "PAYMENT_EXCEEDS_BALANCE", `Payment cannot exceed the pending balance of ₹${currentBalance}`);
-    }
-    return { allocation: null, applied: null, legacyCollected: collectedBeforeReceipt + input.amount };
-  }
-  let { allocation, applied, legacyCollected } = await computeReceiptCalc(member);
-
+  await getMember(env, user, memberId);
   const receiptNo = input.receiptNo || generateReceiptNo();
-  const entry = paymentReceiptInputToDb(memberId, user.id, input, receiptNo);
-  if (bucketsOn && allocation) {
-    entry.arrears_applied = allocation.arrearsApplied;
-    entry.cycle_applied = allocation.cycleApplied;
-    entry.advance_applied = allocation.advanceApplied;
-  }
-  if (dedupOn) {
-    entry.client_request_id = input.clientRequestId;
-  }
-  let rows;
+  let rpcResult;
   try {
-    rows = await supabaseJson(env, "/payment_receipts?select=*", {
-      method: "POST",
-      headers: { Prefer: "return=representation" },
-      body: JSON.stringify(entry),
-    });
-  } catch (error) {
-    // Race loser: a concurrent retry already inserted this key — return it.
-    if (dedupOn && isUniqueViolation(error) && /client_request_id/.test(error.message)) {
-      const prior = await findReceiptByRequestKey(env, user, memberId, input.clientRequestId);
-      if (prior) {
-        return { receipt: prior, member, receiptSms: undefined, duplicate: true };
-      }
-    }
-    // Custom receipt_no collision: friendly 409 instead of a raw Supabase error.
-    if (isUniqueViolation(error) && /receipt_no/.test(error.message)) {
-      throw new ApiError(409, "RECEIPT_NO_TAKEN", `Receipt number ${receiptNo} is already used`);
-    }
-    throw error;
-  }
-  const receipt = rows[0];
-  if (!receipt) throw new ApiError(500, "PAYMENT_RECEIPT_CREATE_FAILED", "Unable to create payment receipt");
-
-  function patchFromCalc(calc, snapshot) {
-    if (bucketsOn && calc.applied) {
-      return {
-        partial_paid_amount: calc.applied.partialPaidAmount,
-        arrears_amount: calc.applied.arrearsAmount,
-        advance_amount: calc.applied.advanceAmount,
-        balance_amount: calc.applied.balanceAmount,
-        total_collected: calc.applied.totalCollected,
-        payment_status: calc.applied.paymentStatus,
-      };
-    }
-    const safeCollected = Math.min(Math.max(calc.legacyCollected, 0), snapshot.feesAmount);
-    const balanceAmount = Math.max(snapshot.feesAmount - safeCollected, 0);
-    return {
-      partial_paid_amount: safeCollected,
-      balance_amount: balanceAmount,
-      payment_status: paymentStatusFromAmounts(snapshot.feesAmount, safeCollected),
-    };
-  }
-  // Optimistic concurrency: the PATCH only lands if nobody else changed the
-  // member since our snapshot. On conflict, recompute from a fresh snapshot
-  // (and fix the receipt's allocation lines) instead of overwriting.
-  const keepStatus = member.status === "Suspended" || member.status === "Deleted";
-  let memberRows = null;
-  let snapshot = member;
-  let calc = { allocation, applied, legacyCollected };
-  try {
-    for (let attempt = 1; attempt <= 3; attempt += 1) {
-      if (attempt > 1) {
-        snapshot = await getMember(env, user, memberId);
-        calc = await computeReceiptCalc(snapshot);
-        allocation = calc.allocation;
-        if (bucketsOn && calc.allocation) {
-          await supabaseJson(env, `/payment_receipts?id=eq.${encodeURIComponent(receipt.id)}`, {
-            method: "PATCH",
-            body: JSON.stringify({
-              arrears_applied: calc.allocation.arrearsApplied,
-              cycle_applied: calc.allocation.cycleApplied,
-              advance_applied: calc.allocation.advanceApplied,
-            }),
-          });
-        }
-      }
-      const memberPatch = patchFromCalc(calc, snapshot);
-      const guard = snapshot.updatedAt ? `&updated_at=eq.${encodeURIComponent(snapshot.updatedAt)}` : "";
-      memberRows = await supabaseJson(env, `/members?id=eq.${encodeURIComponent(memberId)}&owner_user_id=${ownerFilter(user)}${guard}&select=*`, {
-        method: "PATCH",
-        headers: { Prefer: "return=representation" },
-        body: JSON.stringify({
-          ...memberPatch,
-          // A member expired at midnight for unpaid dues revives when the dues clear.
-          status: keepStatus ? snapshot.status : deriveMembershipStatus(snapshot.membershipDue, memberPatch.payment_status),
-        }),
-      });
-      if (memberRows[0]) break;
-      memberRows = null;
-    }
-    if (!memberRows) {
-      throw new ApiError(409, "CONCURRENT_UPDATE", "Someone else just saved this member — please try again");
-    }
-  } catch (error) {
-    // Compensate: never leave an orphan receipt behind a failed member update.
-    try {
-      await supabaseJson(env, `/payment_receipts?id=eq.${encodeURIComponent(receipt.id)}`, { method: "DELETE" });
-    } catch {
-      logError("receipt_compensation_failed", error, { receiptId: receipt.id });
-    }
-    throw error;
-  }
-  if (!memberRows[0]) throw new ApiError(404, "MEMBER_NOT_FOUND", "Member not found");
-
-  const result = {
-    receipt: mapPaymentReceipt(receipt),
-    member: mapMember(memberRows[0]),
-  };
-
-  // Receipt goes out on SMS + email (each queued + auto-retried alone).
-  const notified = await sendReceiptNotifications(env, result.member, result.receipt);
-  result.receiptSms = notified.sms;
-  result.receiptEmail = notified.email;
-
-  return result;
-}
-
-async function findRenewalByRequestKey(env, user, memberId, clientRequestId) {
-  const params = new URLSearchParams({
-    select: "*",
-    member_id: `eq.${memberId}`,
-    owner_user_id: ownerFilter(user),
-    client_request_id: `eq.${clientRequestId}`,
-    limit: "1",
-  });
-  const rows = await supabaseJson(env, `/renewal_history?${params.toString()}`);
-  return rows?.[0] ?? null;
-}
-
-// Finish a renewal whose history row exists but whose member PATCH may never
-// have landed (crash between the writes). Only resumes when the member is
-// provably still at the pre-renewal dates; anything else returns the current
-// state as a duplicate so a later edit is never overwritten.
-async function resumeRenewalFromHistory(env, user, member, historyRow, clientRequestId) {
-  const memberId = member.id;
-  const applied =
-    member.membershipStart === historyRow.new_start_date &&
-    member.membershipDue === historyRow.new_due_date &&
-    member.planType === historyRow.new_plan_type;
-  const untouched =
-    member.membershipStart === historyRow.old_start_date &&
-    member.membershipDue === historyRow.old_due_date;
-  if (applied || !untouched) {
-    const fresh = applied ? member : await getMember(env, user, memberId);
-    return { member: fresh, receipt: null, receiptSms: undefined, duplicate: true };
-  }
-  const bucketsOn = await bucketColumnsAvailable(env);
-  if (!bucketsOn || historyRow.collected_amount == null) {
-    // Pre-bucket rows cannot be resumed safely (collected cash unknown);
-    // surface the wedge honestly instead of guessing.
-    throw new ApiError(409, "RENEW_INCOMPLETE",
-      "This renewal was interrupted before saving. Run the database update, then renew again from the member page.");
-  }
-  const buckets = memberBuckets(member);
-  const renewed = applyRenewalBuckets(buckets, Number(historyRow.amount), Number(historyRow.collected_amount), member.totalCollected);
-  const rows = await supabaseJson(env, `/members?id=eq.${encodeURIComponent(memberId)}&owner_user_id=${ownerFilter(user)}&select=*`, {
-    method: "PATCH",
-    headers: { Prefer: "return=representation" },
+    rpcResult = await supabaseJson(env, "/rpc/collect_member_payment_atomic", {
+    method: "POST",
     body: JSON.stringify({
-      membership_start: historyRow.new_start_date,
-      membership_due: historyRow.new_due_date,
-      fees_amount: renewed.feesAmount,
-      plan_type: historyRow.new_plan_type,
-      payment_status: renewed.paymentStatus,
-      partial_paid_amount: renewed.partialPaidAmount,
-      arrears_amount: renewed.arrearsAmount,
-      advance_amount: renewed.advanceAmount,
-      total_collected: renewed.totalCollected,
-      balance_amount: renewed.balanceAmount,
-      status: deriveMembershipStatus(historyRow.new_due_date, renewed.paymentStatus),
-      sms_sent_3days: false,
-      sms_sent_winback: false,
+      p_member_id: memberId,
+      p_owner_user_id: workspaceOwnerId(user),
+      p_paid_on: input.paidOn,
+      p_amount: input.amount,
+      p_method: input.method,
+      p_note: input.note ?? "",
+      p_receipt_no: receiptNo,
+      p_today: isoDateInTimeZone(),
+      p_idempotency_key: input.idempotencyKey,
     }),
   });
-  if (!rows[0]) throw new ApiError(404, "MEMBER_NOT_FOUND", "Member not found");
-  const updatedMember = mapMember(rows[0]);
-  let receipt = null;
-  try {
-    receipt = await findReceiptByRequestKey(env, user, memberId, `renew:${clientRequestId}`);
-  } catch {
-    receipt = null;
-  }
-  if (!receipt && renewed.allocation.total > 0) {
-    try {
-      const receiptRows = await supabaseJson(env, "/payment_receipts?select=*", {
-        method: "POST",
-        headers: { Prefer: "return=representation" },
-        body: JSON.stringify({
-          member_id: memberId,
-          owner_user_id: user.id,
-          receipt_no: generateReceiptNo(),
-          paid_on: historyRow.renewed_on || isoDateInTimeZone(),
-          amount: renewed.allocation.total,
-          method: historyRow.collected_method || "Cash",
-          note: `Membership Renewal: ${historyRow.new_plan_type} plan (${historyRow.new_start_date} to ${historyRow.new_due_date}) — ${receiptSplitText(renewed.allocation)}`,
-          arrears_applied: renewed.allocation.arrearsApplied,
-          cycle_applied: renewed.allocation.cycleApplied,
-          advance_applied: renewed.allocation.advanceApplied,
-          client_request_id: `renew:${clientRequestId}`,
-        }),
-      });
-      receipt = receiptRows?.[0] ? mapPaymentReceipt(receiptRows[0]) : null;
-    } catch (error) {
-      // Lost a race with another resumer: fetch the winner's receipt.
-      if (isUniqueViolation(error) && /client_request_id/.test(error.message)) {
-        receipt = await findReceiptByRequestKey(env, user, memberId, `renew:${clientRequestId}`).catch(() => null);
-      } else {
-        throw error;
-      }
+  } catch (caught) {
+    const message = caught instanceof Error ? caught.message : "Unable to record payment";
+    if (message.includes("MEMBER_NOT_FOUND")) throw new ApiError(404, "MEMBER_NOT_FOUND", "Member not found");
+    if (message.includes("MEMBER_DELETED")) throw new ApiError(409, "MEMBER_DELETED", "Deleted members cannot receive payments");
+    if (message.includes("PAYMENT_REQUEST_KEY_REUSED")) throw new ApiError(409, "PAYMENT_REQUEST_KEY_REUSED", "This request key was already used for a different payment. Start a new payment attempt.");
+    if (message.includes("PAYMENT_DATE_IN_FUTURE")) throw new ApiError(400, "PAYMENT_DATE_IN_FUTURE", "Payment date can’t be in the future");
+    if (message.includes("PAYMENT_NOT_REQUIRED")) throw new ApiError(400, "PAYMENT_NOT_REQUIRED", "This member has no fees to collect");
+    if (message.includes("PAYMENT_ALREADY_SETTLED")) throw new ApiError(409, "PAYMENT_ALREADY_SETTLED", "This member has no pending balance");
+    if (message.includes("PAYMENT_EXCEEDS_BALANCE")) {
+      const balance = message.match(/₹([\d.]+)/)?.[1];
+      throw new ApiError(400, "PAYMENT_EXCEEDS_BALANCE", balance ? `Payment cannot exceed the pending balance of ₹${balance}` : "Payment exceeds the pending balance");
     }
+    throw caught;
   }
-  const notified = receipt ? await sendReceiptNotifications(env, updatedMember, receipt) : null;
-  logWarn("renew_resumed", { memberId, historyId: historyRow.id });
-  return { member: updatedMember, receipt, receiptSms: notified?.sms, receiptEmail: notified?.email, resumed: true };
-}
 
-async function renewMember(env, user, memberId, membershipStart, membershipDue, feesAmount, planType, paymentStatus = "Pending", collectedAmount = 0, method = "Cash", clientRequestId = null) {
-  const member = await getMember(env, user, memberId);
-  assertNotDeleted(member);
-  if (membershipDue < isoDateInTimeZone()) {
-    throw new ApiError(400, "RENEWAL_ALREADY_EXPIRED", "Plan end date is in the past — pick a future end date");
-  }
-  // Idempotency first: a retried PATCH resumes an interrupted renewal or
-  // returns the current state instead of duplicating history rows, receipts,
-  // and arrears. Receipt notifications are keyed per receipt, so resuming
-  // never re-sends an already-sent message.
-  const historyCols = await idempotencyAvailable(env, "renewal_history");
-  const dedupOn = clientRequestId && historyCols;
-  if (dedupOn) {
-    const prior = await findRenewalByRequestKey(env, user, memberId, clientRequestId);
-    if (prior) {
-      return resumeRenewalFromHistory(env, user, member, prior, clientRequestId);
-    }
-  }
-  const newPlan = planType ?? member.planType;
+  if (!rpcResult?.receipt || !rpcResult?.member) throw new ApiError(500, "PAYMENT_RECEIPT_CREATE_FAILED", "Unable to create payment receipt");
 
-  // Bucket path: arrears stay visible, the new fee stays pure, collection
-  // allocates oldest-first. Pre-migration databases keep legacy behavior.
-  // Pure computation from a snapshot so a lost race can recompute instead of
-  // overwriting a concurrent payment.
-  const bucketsOn = await bucketColumnsAvailable(env);
-  const fees = moneyNum(feesAmount);
-  const collected = moneyNum(collectedAmount);
-  async function computeRenewCalc(current) {
-    const snapBuckets = memberBuckets(current);
-    const snapArrearsClosed = snapBuckets.arrears + cycleDueOf(snapBuckets);
-    const snapCreditUsed = Math.min(snapBuckets.advance, fees);
-    let snapLegacyArrears = 0;
-    if (!bucketsOn) {
-      const oldReceiptTotal = await paymentReceiptTotal(env, user, memberId, current.membershipStart);
-      const oldLegacy = Math.max(0, Math.min(current.partialPaidAmount - oldReceiptTotal, current.feesAmount));
-      snapLegacyArrears = Math.max(current.feesAmount - (oldLegacy + oldReceiptTotal), 0);
-    }
-    const snapTotal = bucketsOn
-      ? snapArrearsClosed + Math.max(fees - snapCreditUsed, 0)
-      : fees + snapLegacyArrears;
-    if (paymentStatus === "Paid" && collected < snapTotal && bucketsOn) {
-      throw new ApiError(400, "INVALID_PAID_AMOUNT", `Paid needs at least Rs.${snapTotal} collected; use Partially Paid instead`);
-    }
-    if (paymentStatus === "Partially Paid") {
-      if (snapTotal < 2) {
-        throw new ApiError(400, "INVALID_PARTIAL_AMOUNT", "Partial payment needs a total of at least 2; mark Paid or Pending instead");
-      }
-      if (collected < 1 || collected >= snapTotal) {
-        throw new ApiError(400, "INVALID_PARTIAL_AMOUNT", `Partial amount must be between 1 and ${snapTotal - 1}`);
-      }
-    }
-    const snapPaid = paymentStatus === "Pending" ? 0 : paymentStatus === "Paid" && !bucketsOn ? snapTotal : collected;
-    const snapRenewed = bucketsOn ? applyRenewalBuckets(snapBuckets, fees, snapPaid, current.totalCollected) : null;
-    return {
-      totalOwed: snapTotal,
-      paidNow: snapPaid,
-      renewed: snapRenewed,
-      safePartial: bucketsOn ? snapRenewed.allocation.total : snapPaid,
-      balanceAmount: bucketsOn ? snapRenewed.balanceAmount : Math.max(snapTotal - snapPaid, 0),
-      derivedStatus: bucketsOn ? snapRenewed.paymentStatus : paymentStatusFromAmounts(snapTotal, snapPaid),
-      historyArrears: bucketsOn ? snapRenewed.arrearsClosed : snapLegacyArrears,
-    };
-  }
-  let calc = await computeRenewCalc(member);
-  const totalOwed = calc.totalOwed;
-  const paidNow = calc.paidNow;
-  const renewed = calc.renewed;
-  const safePartial = calc.safePartial;
-  const balanceAmount = calc.balanceAmount;
-  const derivedStatus = calc.derivedStatus;
-  const historyArrears = calc.historyArrears;
-
-  const historyEntry = {
-    member_id: memberId,
-    owner_user_id: user.id,
-    old_plan_type: member.planType,
-    new_plan_type: newPlan,
-    old_start_date: member.membershipStart,
-    old_due_date: member.membershipDue,
-    new_start_date: membershipStart,
-    new_due_date: membershipDue,
-    amount: fees,
-    arrears_carried: historyArrears,
-    payment_status: derivedStatus,
-    renewed_on: isoDateInTimeZone(),
+  return {
+    receipt: mapPaymentReceipt(rpcResult.receipt),
+    member: mapMember(rpcResult.member),
   };
-  if (historyCols) {
-    historyEntry.old_amount = member.feesAmount;
-  }
-  if (bucketsOn) {
-    historyEntry.collected_amount = paidNow;
-    historyEntry.collected_method = method;
-  }
-  if (dedupOn) {
-    historyEntry.client_request_id = clientRequestId;
-  }
-  let historyRows;
-  try {
-    historyRows = await supabaseJson(env, "/renewal_history?select=*", {
-      method: "POST",
-      headers: { Prefer: "return=representation" },
-      body: JSON.stringify(historyEntry),
-    });
-  } catch (error) {
-    // Race loser: the winner may still be in flight, so wait a beat, then
-    // either return its finished state or resume an interrupted one.
-    if (dedupOn && isUniqueViolation(error) && /client_request_id/.test(error.message)) {
-      await sleep(1500);
-      const prior = await findRenewalByRequestKey(env, user, memberId, clientRequestId);
-      const fresh = await getMember(env, user, memberId);
-      if (!prior) {
-        return { member: fresh, receipt: null, receiptSms: undefined, duplicate: true };
-      }
-      return resumeRenewalFromHistory(env, user, fresh, prior, clientRequestId);
-    }
-    throw error;
-  }
-  const historyId = historyRows?.[0]?.id;
-
-  // Create a payment receipt only for money actually collected at renewal time.
-  // A receipt failure deletes the history row again: without this the retry
-  // would find the history key and the renewal could never complete cleanly.
-  let receipt = null;
-  if (safePartial > 0) {
-    const receiptNo = generateReceiptNo();
-    const receiptBody = {
-      member_id: memberId,
-      owner_user_id: user.id,
-      receipt_no: receiptNo,
-      // Cash is booked today even when the new cycle starts later.
-      paid_on: isoDateInTimeZone(),
-      amount: safePartial,
-      method,
-      note: bucketsOn && renewed
-        ? `Membership Renewal: ${newPlan} plan (${membershipStart} to ${membershipDue}) — ${receiptSplitText(renewed.allocation)}`
-        : `Membership Renewal: ${newPlan} plan (${membershipStart} to ${membershipDue})${historyArrears > 0 ? ` (incl. Rs.${historyArrears} old dues)` : ""}`,
-    };
-    if (bucketsOn && renewed) {
-      receiptBody.arrears_applied = renewed.allocation.arrearsApplied;
-      receiptBody.cycle_applied = renewed.allocation.cycleApplied;
-      receiptBody.advance_applied = renewed.allocation.advanceApplied;
-    }
-    if (dedupOn) {
-      receiptBody.client_request_id = `renew:${clientRequestId}`;
-    }
-    let receiptRows;
-    try {
-      receiptRows = await supabaseJson(env, "/payment_receipts?select=*", {
-        method: "POST",
-        headers: { Prefer: "return=representation" },
-        body: JSON.stringify(receiptBody),
-      });
-    } catch (receiptError) {
-      if (historyId) {
-        try {
-          await supabaseJson(env, `/renewal_history?id=eq.${encodeURIComponent(historyId)}`, { method: "DELETE" });
-        } catch {
-          logError("renew_history_compensation_failed", receiptError, { memberId, historyId });
-        }
-      }
-      throw receiptError;
-    }
-    receipt = receiptRows && receiptRows[0] ? mapPaymentReceipt(receiptRows[0]) : null;
-  }
-
-  // Optimistic concurrency: only land if the member is untouched since our
-  // snapshot. On conflict, recompute from fresh data and fix the history +
-  // receipt rows to match before retrying.
-  let rows = null;
-  let snapshot = member;
-  try {
-    for (let attempt = 1; attempt <= 3; attempt += 1) {
-      if (attempt > 1) {
-        snapshot = await getMember(env, user, memberId);
-        calc = await computeRenewCalc(snapshot);
-        if (historyId) {
-          await supabaseJson(env, `/renewal_history?id=eq.${encodeURIComponent(historyId)}`, {
-            method: "PATCH",
-            body: JSON.stringify({
-              arrears_carried: calc.historyArrears,
-              payment_status: calc.derivedStatus,
-              ...(bucketsOn ? { collected_amount: calc.paidNow } : {}),
-            }),
-          });
-        }
-        if (receipt && bucketsOn && calc.renewed) {
-          await supabaseJson(env, `/payment_receipts?id=eq.${encodeURIComponent(receipt.id)}`, {
-            method: "PATCH",
-            body: JSON.stringify({
-              amount: calc.safePartial,
-              arrears_applied: calc.renewed.allocation.arrearsApplied,
-              cycle_applied: calc.renewed.allocation.cycleApplied,
-              advance_applied: calc.renewed.allocation.advanceApplied,
-              note: `Membership Renewal: ${newPlan} plan (${membershipStart} to ${membershipDue}) — ${receiptSplitText(calc.renewed.allocation)}`,
-            }),
-          });
-        }
-      }
-      const guard = snapshot.updatedAt ? `&updated_at=eq.${encodeURIComponent(snapshot.updatedAt)}` : "";
-      rows = await supabaseJson(env, `/members?id=eq.${encodeURIComponent(memberId)}&owner_user_id=${ownerFilter(user)}${guard}&select=*`, {
-        method: "PATCH",
-        headers: { Prefer: "return=representation" },
-        body: JSON.stringify({
-          membership_start: membershipStart,
-          membership_due: membershipDue,
-          fees_amount: bucketsOn && calc.renewed ? calc.renewed.feesAmount : calc.totalOwed,
-          plan_type: newPlan,
-          payment_status: calc.derivedStatus,
-          partial_paid_amount: bucketsOn && calc.renewed ? calc.renewed.partialPaidAmount : calc.safePartial,
-          ...(bucketsOn && calc.renewed
-            ? {
-                arrears_amount: calc.renewed.arrearsAmount,
-                advance_amount: calc.renewed.advanceAmount,
-                total_collected: calc.renewed.totalCollected,
-              }
-            : {}),
-          balance_amount: calc.balanceAmount,
-          status: deriveMembershipStatus(membershipDue, calc.derivedStatus),
-          sms_sent_3days: false,
-          sms_sent_winback: false,
-        }),
-      });
-      if (rows[0]) break;
-      rows = null;
-    }
-    if (!rows) {
-      throw new ApiError(409, "CONCURRENT_UPDATE", "Someone else just saved this member — please try again");
-    }
-  } catch (error) {
-    // Compensate: roll back the history entry and renewal receipt.
-    try {
-      if (receipt) {
-        await supabaseJson(env, `/payment_receipts?id=eq.${encodeURIComponent(receipt.id)}`, { method: "DELETE" });
-      }
-      if (historyId) {
-        await supabaseJson(env, `/renewal_history?id=eq.${encodeURIComponent(historyId)}`, { method: "DELETE" });
-      }
-    } catch {
-      logError("renew_compensation_failed", error, { memberId });
-    }
-    throw error;
-  }
-  if (!rows[0]) throw new ApiError(404, "MEMBER_NOT_FOUND", "Member not found");
-
-  const updatedMember = mapMember(rows[0]);
-  // Surface the receipt outcomes like createPaymentReceipt does, so a
-  // failed renewal message is visible instead of silently swallowed.
-  const notified = receipt ? await sendReceiptNotifications(env, updatedMember, receipt) : null;
-
-  return { member: updatedMember, receipt, receiptSms: notified?.sms, receiptEmail: notified?.email };
 }
 
-function assertNotDeleted(member) {
-  if (member.status === "Deleted") {
-    throw new ApiError(400, "MEMBER_DELETED", "This member is deleted. Restore the member first.");
+async function renewMember(env, user, memberId, membershipStart, membershipDue, feesAmount, planType, paymentStatus = "Pending", partialPaidAmount = 0, paymentMethod = "Cash", idempotencyKey = crypto.randomUUID()) {
+  const member = await getMember(env, user, memberId);
+  const newPlan = planType ?? member.planType;
+  if (member.status === "Deleted") throw new ApiError(409, "MEMBER_DELETED", "Deleted members cannot be renewed");
+  if (newPlan !== "Custom") membershipDue = calculatePlanDueDate(membershipStart, newPlan);
+  assertDueDateOrder(membershipStart, membershipDue);
+  const normalizedPayment = normalizeMemberPayment({
+    ...member,
+    feesAmount,
+    paymentStatus,
+    partialPaidAmount,
+  });
+  
+  const receiptNo = normalizedPayment.partialPaidAmount > 0 ? generateReceiptNo() : null;
+  const renewedOn = isoDateInTimeZone();
+  let renewalResult;
+  try {
+    renewalResult = await supabaseJson(env, "/rpc/renew_member_atomic_idempotent", {
+      method: "POST",
+      body: JSON.stringify({
+        p_member_id: memberId,
+        p_owner_user_id: workspaceOwnerId(user),
+        p_membership_start: membershipStart,
+        p_membership_due: membershipDue,
+        p_fees_amount: feesAmount,
+        p_plan_type: newPlan,
+        p_payment_status: normalizedPayment.paymentStatus,
+        p_partial_paid_amount: normalizedPayment.partialPaidAmount,
+        p_balance_amount: normalizedPayment.balanceAmount,
+        p_status: membershipStatusForDates(membershipDue, normalizedPayment.paymentStatus, undefined, membershipStart),
+        p_receipt_no: receiptNo,
+        p_payment_method: paymentMethod,
+        p_renewed_on: renewedOn,
+        p_idempotency_key: idempotencyKey,
+      }),
+    });
+  } catch (caught) {
+    const message = caught instanceof Error ? caught.message : "Unable to renew member";
+    if (message.includes("MEMBER_NOT_FOUND")) throw new ApiError(404, "MEMBER_NOT_FOUND", "Member not found");
+    if (message.includes("MEMBER_DELETED")) throw new ApiError(409, "MEMBER_DELETED", "Deleted members cannot be renewed");
+    if (message.includes("RENEWAL_ALREADY_SCHEDULED")) throw new ApiError(409, "RENEWAL_ALREADY_SCHEDULED", "A next plan is already scheduled for this member");
+    if (message.includes("RENEWAL_ALREADY_RECORDED")) throw new ApiError(409, "RENEWAL_ALREADY_RECORDED", "A renewal already exists for this start date");
+    if (message.includes("RENEWAL_REQUEST_KEY_REUSED")) throw new ApiError(409, "RENEWAL_REQUEST_KEY_REUSED", "This renewal request key was already used for different details");
+    throw caught;
   }
+  if (!renewalResult?.member) throw new ApiError(404, "MEMBER_NOT_FOUND", "Member not found");
+
+  return mapMember(renewalResult.member);
 }
 
 async function suspendMember(env, user, memberId) {
   const member = await getMember(env, user, memberId);
-  assertNotDeleted(member);
-  // Suspend-only and idempotent: unsuspend goes through restore, never a
-  // second tap here.
-  if (member.status === "Suspended") {
-    return member;
-  }
+  if (member.status === "Deleted") throw new ApiError(409, "MEMBER_DELETED", "Deleted members cannot be suspended or reactivated");
+  const nextStatus = member.status === "Suspended"
+    ? membershipStatusForDates(member.membershipDue, member.paymentStatus, undefined, member.membershipStart)
+    : "Suspended";
   const rows = await supabaseJson(env, `/members?id=eq.${encodeURIComponent(memberId)}&owner_user_id=${ownerFilter(user)}&select=*`, {
     method: "PATCH",
     headers: { Prefer: "return=representation" },
-    body: JSON.stringify({ status: "Suspended" }),
+    body: JSON.stringify({ status: nextStatus }),
   });
   if (!rows[0]) throw new ApiError(404, "MEMBER_NOT_FOUND", "Member not found");
   return mapMember(rows[0]);
@@ -2241,111 +2831,50 @@ async function deleteMember(env, user, memberId) {
   return mapMember(rows[0]);
 }
 
-async function restoreMember(env, user, memberId) {
-  const member = await getMember(env, user, memberId);
-  if (member.status !== "Deleted" && member.status !== "Suspended") {
-    throw new ApiError(409, "NOT_DELETED", "Only a deleted or stopped member can be restored");
-  }
-  const rows = await supabaseJson(env, `/members?id=eq.${encodeURIComponent(memberId)}&owner_user_id=${ownerFilter(user)}&select=*`, {
-    method: "PATCH",
-    headers: { Prefer: "return=representation" },
-    body: JSON.stringify({ status: deriveMembershipStatus(member.membershipDue, member.paymentStatus) }),
-  });
-  if (!rows[0]) throw new ApiError(404, "MEMBER_NOT_FOUND", "Member not found");
-  return mapMember(rows[0]);
-}
-
-// Hard delete: member + visits + receipts + renewals + message logs, atomically.
-// Only for members that are already soft-deleted: purge is the second,
-// deliberate step after Delete, never a one-tap accident.
-async function purgeMember(env, user, memberId) {
-  const member = await getMember(env, user, memberId);
-  if (member.status !== "Deleted") {
-    throw new ApiError(400, "PURGE_REQUIRES_DELETE", "Delete the member first, then delete forever from the Deleted list");
-  }
-  try {
-    const counts = await supabaseJson(env, "/rpc/purge_member_data", {
-      method: "POST",
-      body: JSON.stringify({ p_member_id: memberId }),
-    });
-    logWarn("member_purged", { memberId, by: user.email, counts });
-    return counts;
-  } catch (error) {
-    if (error instanceof ApiError && /MEMBER_NOT_FOUND/.test(error.message)) {
-      throw new ApiError(404, "MEMBER_NOT_FOUND", "Member not found");
-    }
-    if (error instanceof ApiError && error.status === 404) {
-      throw new ApiError(503, "MIGRATION_MISSING", "Database update needed: run APPLY_MISSING_MIGRATIONS.sql in Supabase first");
-    }
-    throw error;
-  }
-}
-
-// Full gym reset: every member, receipt, renewal, visit, and message log.
-// Settings and credentials survive. Developers and trainers both may run it;
-// the UI gates it behind a typed confirmation and a backup reminder.
-async function wipeAllGymData(env, user) {
-  try {
-    const counts = await supabaseJson(env, "/rpc/wipe_all_gym_data", {
-      method: "POST",
-      body: JSON.stringify({ p_owner_id: user.id }),
-    });
-    logWarn("gym_data_wiped", { by: user.email, counts });
-    return counts;
-  } catch (error) {
-    if (error instanceof ApiError && (error.status === 404 || /p_owner_id|wipe_all_gym_data/i.test(error.message))) {
-      throw new ApiError(503, "MIGRATION_MISSING", "Database update needed: run APPLY_MISSING_MIGRATIONS.sql in Supabase first");
-    }
-    throw error;
-  }
-}
-
 async function listAttendance(env, user, memberId, month) {
   await getMember(env, user, memberId);
   const params = new URLSearchParams({
     select: "*",
     member_id: `eq.${memberId}`,
-    order: "visit_date.desc",
+    order: "visit_date.desc,id.asc",
   });
-  if (month && /^\d{4}-(0[1-9]|1[0-2])$/.test(month)) {
-    const [filterYear, filterMonth] = month.split("-").map(Number);
-    const nextMonth = filterMonth === 12 ? `${filterYear + 1}-01` : `${filterYear}-${String(filterMonth + 1).padStart(2, "0")}`;
+  if (month) {
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) {
+      throw new ApiError(400, "INVALID_ATTENDANCE_MONTH", "Month must use YYYY-MM format");
+    }
+    const [year, monthNumber] = month.split("-").map(Number);
+    const nextMonthStart = new Date(Date.UTC(year, monthNumber, 1)).toISOString().slice(0, 10);
     params.set("visit_date", `gte.${month}-01`);
-    params.append("visit_date", `lt.${nextMonth}-01`);
+    params.append("visit_date", `lt.${nextMonthStart}`);
   }
-  const rows = await supabaseJson(env, `/attendance?${params.toString()}`);
+  const rows = await supabaseJsonAll(env, `/attendance?${params.toString()}`);
   return rows.map(mapAttendance);
 }
 
 async function createAttendance(env, user, memberId, visitDate, weightKg) {
-  const member = await getMember(env, user, memberId);
-  assertNotDeleted(member);
-  const existing = await supabaseJson(env, `/attendance?select=id&member_id=eq.${encodeURIComponent(memberId)}&visit_date=eq.${encodeURIComponent(visitDate)}&limit=1`);
-  if (existing && existing.length > 0) {
-    throw new ApiError(409, "VISIT_ALREADY_LOGGED", "A visit is already logged for this date");
+  try {
+    const rows = await supabaseJson(env, "/rpc/create_attendance_atomic", {
+      method: "POST",
+      body: JSON.stringify({
+        p_member_id: memberId,
+        p_owner_user_id: workspaceOwnerId(user),
+        p_visit_date: visitDate,
+        p_weight_kg: weightKg ?? null,
+        p_today: isoDateInTimeZone(),
+      }),
+    });
+    return mapAttendance(rows[0]);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (message.includes("MEMBER_NOT_FOUND")) throw new ApiError(404, "MEMBER_NOT_FOUND", "Member not found");
+    if (message.includes("MEMBER_DELETED")) throw new ApiError(409, "MEMBER_DELETED", "Deleted members can’t check in");
+    if (message.includes("VISIT_DATE_IN_FUTURE")) throw new ApiError(400, "VISIT_DATE_IN_FUTURE", "A visit can’t be recorded for a future date");
+    if (message.includes("VISIT_OUTSIDE_MEMBERSHIP")) throw new ApiError(400, "VISIT_OUTSIDE_MEMBERSHIP", "Choose a date within the member’s membership period");
+    if (message.includes("GYM_CLOSED")) throw new ApiError(409, "GYM_CLOSED", message.includes("Sundays") ? "The gym is closed on Sundays. Membership dates still follow the calendar." : "The gym is closed on this date. Membership dates still follow the calendar.");
+    if (message.includes("MEMBERSHIP_INACTIVE")) throw new ApiError(409, "MEMBERSHIP_INACTIVE", "This member can’t check in today while their membership is inactive");
+    if (message.includes("VISIT_ALREADY_LOGGED")) throw new ApiError(409, "VISIT_ALREADY_LOGGED", "A visit is already logged for this member on that date");
+    throw error;
   }
-  const rows = await supabaseJson(env, "/attendance?select=*", {
-    method: "POST",
-    headers: { Prefer: "return=representation" },
-    body: JSON.stringify({
-      member_id: memberId,
-      visit_date: visitDate,
-      weight_kg: weightKg ?? null,
-    }),
-  });
-  // A visit weight is the member's newest known weight — unless a LATER visit
-  // already recorded one (backdated entries must not rewind the profile).
-  // BMI recalculates itself (generated column).
-  if (weightKg !== undefined && weightKg !== null) {
-    const later = await supabaseJson(env, `/attendance?select=id&member_id=eq.${encodeURIComponent(memberId)}&visit_date=gt.${encodeURIComponent(visitDate)}&weight_kg=not.is.null&limit=1`);
-    if (!later || later.length === 0) {
-      await supabaseJson(env, `/members?id=eq.${encodeURIComponent(memberId)}&owner_user_id=${ownerFilter(user)}&select=id`, {
-        method: "PATCH",
-        body: JSON.stringify({ weight_kg: weightKg }),
-      });
-    }
-  }
-  return mapAttendance(rows[0]);
 }
 
 async function deleteAttendance(env, user, attendanceId) {
@@ -2357,2355 +2886,655 @@ async function deleteAttendance(env, user, attendanceId) {
   });
 }
 
+async function getDashboardStats(env, user) {
+  const today = isoDateInTimeZone();
+  const weekEnd = isoDateInTimeZone(addDays(new Date(), 7));
+  const monthStart = `${today.slice(0, 8)}01`;
+
+  const [total, active, expired, pending, partiallyPaid, due, newThisMonth] = await Promise.all([
+    countRows(env, "members", [["owner_user_id", ownerFilter(user)], ["status", "neq.Deleted"]]),
+    countRows(env, "members", [["owner_user_id", ownerFilter(user)], ["status", "eq.Active"]]),
+    countRows(env, "members", [["owner_user_id", ownerFilter(user)], ["status", "eq.Expired"]]),
+    countRows(env, "members", [["owner_user_id", ownerFilter(user)], ["status", "neq.Deleted"], ["payment_status", "eq.Pending"]]),
+    countRows(env, "members", [["owner_user_id", ownerFilter(user)], ["status", "neq.Deleted"], ["payment_status", "eq.Partially Paid"]]),
+    countRows(env, "members", [
+      ["owner_user_id", ownerFilter(user)],
+      ["status", "eq.Active"],
+      ["membership_due", `gte.${today}`],
+      ["membership_due", `lte.${weekEnd}`],
+    ]),
+    countRows(env, "members", [["owner_user_id", ownerFilter(user)], ["status", "neq.Deleted"], ["created_at", `gte.${monthStart}`]]),
+  ]);
+
+  return {
+    total_members: total,
+    active,
+    expired,
+    due_this_week: due,
+    pending_payments: pending + partiallyPaid,
+    new_this_month: newThisMonth,
+  };
+}
+
+async function getPaymentReceiptSummary(env, user, windows) {
+  const summary = await supabaseJson(env, "/rpc/payment_receipt_summary_for_trainer", {
+    method: "POST",
+    body: JSON.stringify({
+      p_owner_user_id: workspaceOwnerId(user),
+      p_range_start: windows.rangeStart,
+      p_range_end: windows.rangeEnd,
+      p_current_month_start: windows.currentMonthStart,
+      p_current_month_end: windows.currentMonthEnd,
+      p_selected_month_start: windows.selectedMonthStart,
+      p_selected_month_end: windows.selectedMonthEnd,
+    }),
+  });
+  if (!summary || typeof summary !== "object") {
+    throw new ApiError(502, "PAYMENT_SUMMARY_FAILED", "Database returned an invalid payment summary");
+  }
+  return {
+    allTimeCollectedAmount: Number(summary.allTimeCollectedAmount ?? 0),
+    thisMonthCollectedAmount: Number(summary.thisMonthCollectedAmount ?? 0),
+    rangeCollectedAmount: Number(summary.rangeCollectedAmount ?? 0),
+    rangeMemberIds: Array.isArray(summary.rangeMemberIds) ? summary.rangeMemberIds.map(String) : [],
+    activityMemberCount: Number(summary.activityMemberCount ?? 0),
+    activityMemberIds: Array.isArray(summary.activityMemberIds) ? summary.activityMemberIds.map(String) : [],
+    rangeNewMemberCount: Number(summary.rangeNewMemberCount ?? 0),
+    rangeRenewalCount: Number(summary.rangeRenewalCount ?? 0),
+    currentMonthActivityMemberCount: Number(summary.currentMonthActivityMemberCount ?? 0),
+    currentMonthNewMemberCount: Number(summary.currentMonthNewMemberCount ?? 0),
+    currentMonthRenewalCount: Number(summary.currentMonthRenewalCount ?? 0),
+    monthCollectedAmount: Number(summary.monthCollectedAmount ?? 0),
+    monthReceiptCount: Number(summary.monthReceiptCount ?? 0),
+    monthMemberCount: Number(summary.monthMemberCount ?? 0),
+  };
+}
+
 async function runExpireStatus(env) {
   const today = isoDateInTimeZone();
   
-  // 1. Expire plan ended yesterday or earlier
+  // 1. Expire plans that ended before today.
   const rows1 = await supabaseJson(env, `/members?status=eq.Active&membership_due=lt.${today}&select=id`, {
     method: "PATCH",
     headers: { Prefer: "return=representation" },
     body: JSON.stringify({ status: "Expired" }),
   });
-  
-  // 2. Expire plan ending today with unpaid status
-  const rows2 = await supabaseJson(env, `/members?status=eq.Active&membership_due=eq.${today}&payment_status=in.(Pending,Partially Paid)&select=id`, {
+
+  const scheduledExpired = await supabaseJson(env, `/members?status=eq.Scheduled&membership_due=lt.${today}&select=id`, {
     method: "PATCH",
     headers: { Prefer: "return=representation" },
     body: JSON.stringify({ status: "Expired" }),
   });
   
-  return rows1.length + rows2.length;
+  // 2. Expire plans ending today with an unpaid current plan.
+  const rows2 = await supabaseJson(env, `/members?status=in.(Active,Scheduled)&membership_due=eq.${today}&payment_status=in.(Pending,Partially%20Paid)&select=id`, {
+    method: "PATCH",
+    headers: { Prefer: "return=representation" },
+    body: JSON.stringify({ status: "Expired" }),
+  });
+
+  // 3. Activate plans whose start date has arrived.
+  const started = await supabaseJson(env, `/members?status=eq.Scheduled&membership_start=lte.${today}&membership_due=gte.${today}&select=id`, {
+    method: "PATCH",
+    headers: { Prefer: "return=representation" },
+    body: JSON.stringify({ status: "Active" }),
+  });
+
+  return rows1.length + scheduledExpired.length + rows2.length + started.length;
 }
 
-function smsSendingConfigured(env, settings) {
-  return Boolean((settings.smsgate_username || env.SMSGATE_USERNAME) && (settings.smsgate_password || env.SMSGATE_PASSWORD));
+function isMemberPlanLessThanOneMonth(member) {
+  if (member.planType !== "Custom") return false;
+  if (!member.membershipStart || !member.membershipDue) return false;
+  const start = new Date(member.membershipStart);
+  const due = new Date(member.membershipDue);
+  const diffTime = due.getTime() - start.getTime();
+  const diffDays = Math.round(diffTime / ONE_DAY_MS);
+  return diffDays < 30;
 }
 
 async function runSmsReminder(env) {
+  await supabaseJson(env, "/rpc/expire_stale_notification_deliveries", {
+    method: "POST",
+    body: JSON.stringify({ p_today: isoDateInTimeZone() }),
+  });
   const settings = await getSystemSettings(env);
+  const notificationSummary = getNotificationStatusSummary(settings, env);
+  const hasSms = notificationSummary.smsConfigured && notificationSummary.smsEnabled && !notificationSummary.smsAutoPaused;
+  const hasWhatsApp = notificationSummary.whatsAppConfigured && notificationSummary.whatsappEnabled && !notificationSummary.whatsappAutoPaused;
 
-  const smsEnabled = settings.sms_enabled !== "false";
-  const smsAutoPaused = settings.sms_auto_reminder_paused === "true";
-  const anyChannel = (smsEnabled && smsSendingConfigured(env, settings))
-    || (settings.wa_enabled === "true" && waSendingConfigured(env, settings))
-    || (settings.email_enabled !== "false" && emailSendingConfigured(env, settings));
 
-  const result = { sent: 0, failed: 0, queued: 0, skipped: 0, aborted: false, error: "" };
-  if (smsAutoPaused || !anyChannel) {
-    logWarn("sms_reminders_skipped", { smsEnabled, smsAutoPaused, anyChannel });
-    result.error = smsAutoPaused ? "Automatic reminders are paused" : "No notification channel is configured";
-    await saveSmsRunStats(env, result);
-    return result;
-  }
-  // Shared across the run: a channel that fails auth/config for one member is
-  // skipped for the rest instead of burning one failed attempt per member.
-  const runState = { dead: new Set() };
 
-  const BATCH_CAP = 250;
-  // Deterministic dedup keys: a re-run never creates a second outbox row for
-  // the same member+occasion, so redelivery is impossible by construction.
-  const todayIst = isoDateInTimeZone();
-
-  // 1. Process 3-Day Alerts via SMS (1-3 day window catches missed cron days)
-  const threeDayMembers = (await membersNeedingReminder(env)).slice(0, BATCH_CAP);
+  let sent = 0;
+  const today = isoDateInTimeZone();
+  const scopedSmsOwners = new Set((await supabaseJsonAll(env, "/gym_smsgate_settings?select=workspace_owner_user_id")).map(row => row.workspace_owner_user_id));
+  const preferences = new Map((await supabaseJsonAll(env, "/gym_reminder_preferences?select=workspace_owner_user_id,sms_paused,whatsapp_paused"))
+    .map(row => [row.workspace_owner_user_id, row]));
+  const canSend = (owner, channel) => channel === "sms"
+    ? (hasSms || (notificationSummary.smsEnabled && !notificationSummary.smsAutoPaused && scopedSmsOwners.has(owner))) && !preferences.get(owner)?.sms_paused
+    : hasWhatsApp && !preferences.get(owner)?.whatsapp_paused;
+  const threeDayMembers = await membersDueInThreeDays(env, today);
   for (const member of threeDayMembers) {
-    if (result.aborted) break;
-    const owes3day = memberBalanceOwed(member);
-    const outcome = await dispatchSmart(env, {
-      phone: member.phone,
-      email: member.email,
-      message: owes3day > 0 ? createBalanceReminderText(member, "3day") : createReminderText(member),
-      kind: "reminder_3day",
-      memberId: member.id,
-      clientRequestId: `auto:3day:${member.id}:${member.membershipDue}`,
-      onSentAction: "reminder_3day",
-      runState,
-    });
-    tallyReminderOutcome(result, outcome, member.id, "sms_3day_reminder");
-    await sleep(SMS_BULK_PACING_MS);
-  }
-
-  // 2. Process Due Day Alerts via SMS (once per member per day: progress is
-  // tracked so a retry only covers members not yet notified).
-  if (!result.aborted) {
-    if (settings.sms_last_dueday_run === todayIst) {
-      logInfo("sms_dueday_run_skipped", { reason: "already ran today", today: todayIst });
-    } else {
-      let progress = { date: todayIst, sent: [] };
-      try {
-        const parsed = settings.sms_dueday_progress ? JSON.parse(settings.sms_dueday_progress) : null;
-        if (parsed && parsed.date === todayIst && Array.isArray(parsed.sent)) {
-          progress = parsed;
-        }
-      } catch {
-        progress = { date: todayIst, sent: [] };
-      }
-      const alreadySent = new Set(progress.sent);
-      const todayMembers = (await membersDueToday(env)).slice(0, BATCH_CAP);
-      let dueDayFailures = 0;
-      for (const member of todayMembers) {
-        if (result.aborted) break;
-        if (alreadySent.has(member.id)) {
-          result.skipped += 1;
-          continue;
-        }
-        const owesDueday = memberBalanceOwed(member);
-        const outcome = await dispatchSmart(env, {
-          phone: member.phone,
-          email: member.email,
-          message: owesDueday > 0 ? createBalanceReminderText(member, "dueday") : createDueDayReminderText(member),
-          kind: "reminder_dueday",
-          memberId: member.id,
-          clientRequestId: `auto:dueday:${member.id}:${todayIst}`,
-          runState,
-        });
-        tallyReminderOutcome(result, outcome, member.id, "sms_dueday_reminder");
-        if (outcome.status === "sent") {
-          alreadySent.add(member.id);
-        } else {
-          dueDayFailures += 1;
-        }
-        await sleep(SMS_BULK_PACING_MS);
-      }
-      await saveSystemSettings(env, { sms_dueday_progress: JSON.stringify({ date: todayIst, sent: [...alreadySent] }) });
-      if (dueDayFailures === 0 && !result.aborted) {
-        await saveSystemSettings(env, { sms_last_dueday_run: todayIst });
-      }
+    if (isMemberPlanLessThanOneMonth(member)) continue;
+    const scheduledFor = isoDateInTimeZone(addDays(new Date(`${member.membershipDue}T12:00:00+05:30`), -3));
+    if (scheduledFor > today) continue;
+    const message = createReminderText(member, today);
+    if (canSend(member.ownerUserId, "sms") && member.smsReminderOptIn) {
+      if (await deliverReminderChannel(env, member, "renewal_3day", "sms", scheduledFor, message)) sent += 1;
+    }
+    if (canSend(member.ownerUserId, "whatsapp") && member.whatsappReminderOptIn) {
+      if (await deliverReminderChannel(env, member, "renewal_3day", "whatsapp", scheduledFor, message)) sent += 1;
     }
   }
 
-  // 3. Process Win-Back Alerts via SMS (expired 15+ days ago, once each)
-  if (!result.aborted) {
-    const winbackMembers = (await membersNeedingWinback(env)).slice(0, BATCH_CAP);
-    for (const member of winbackMembers) {
-      if (result.aborted) break;
-      const outcome = await dispatchSmart(env, {
-        phone: member.phone,
-        email: member.email,
-        message: createWinbackText(member),
-        kind: "winback",
-        memberId: member.id,
-        clientRequestId: `auto:winback:${member.id}:${member.membershipDue}`,
-        onSentAction: "winback",
-        runState,
-      });
-      tallyReminderOutcome(result, outcome, member.id, "sms_winback");
-      await sleep(SMS_BULK_PACING_MS);
+  const dueTodayMembers = await membersDueToday(env, today);
+  for (const member of dueTodayMembers) {
+    if (isMemberPlanLessThanOneMonth(member)) continue;
+    const scheduledFor = member.membershipDue;
+    const message = createDueDayReminderText(member, today);
+    if (canSend(member.ownerUserId, "sms") && member.smsReminderOptIn) {
+      if (await deliverReminderChannel(env, member, "renewal_due", "sms", scheduledFor, message)) sent += 1;
+    }
+    if (canSend(member.ownerUserId, "whatsapp") && member.whatsappReminderOptIn) {
+      if (await deliverReminderChannel(env, member, "renewal_due", "whatsapp", scheduledFor, message)) sent += 1;
     }
   }
 
-  // 4. Overdue balance nudge (expired exactly 2 days ago and still owes).
-  // Date-anchored query fires once per member; the idempotency key makes a
-  // same-day re-run replay instead of resending. All plan lengths included.
-  if (!result.aborted) {
-    const balanceMembers = (await membersNeedingBalanceNudge(env)).slice(0, BATCH_CAP);
-    for (const member of balanceMembers) {
-      if (result.aborted) break;
-      const outcome = await dispatchSmart(env, {
-        phone: member.phone,
-        email: member.email,
-        message: createBalanceReminderText(member, "overdue2day"),
-        kind: "balance_overdue",
-        memberId: member.id,
-        clientRequestId: `auto:balance2day:${member.id}:${member.membershipDue}`,
-        runState,
-      });
-      tallyReminderOutcome(result, outcome, member.id, "sms_balance_overdue");
-      await sleep(SMS_BULK_PACING_MS);
+  const balanceDueMembers = await supabaseJsonAll(env, `/rpc/list_overdue_balance_reminder_members?p_today=${today}`);
+  for (const row of balanceDueMembers) {
+    const member = { id: row.id, ownerUserId: row.owner_user_id, phone: row.phone };
+    const message = "Hi, your Fitness World membership has an overdue balance. If you have already paid, please share the payment details so your trainer can verify it. - Fitness World";
+    if (canSend(member.ownerUserId, "sms") && row.sms_reminder_opt_in) {
+      if (await deliverReminderChannel(env, member, "balance_overdue", "sms", row.scheduled_for, message)) sent += 1;
+    }
+    if (canSend(member.ownerUserId, "whatsapp") && row.whatsapp_reminder_opt_in) {
+      if (await deliverReminderChannel(env, member, "balance_overdue", "whatsapp", row.scheduled_for, message)) sent += 1;
     }
   }
 
-  await saveSmsRunStats(env, result);
-  return result;
+  return sent;
 }
 
-function tallyReminderOutcome(result, outcome, memberId, event) {
-  if (outcome.duplicate === true) {
-    return;
-  }
-  if (outcome.status === "sent") {
-    result.sent += 1;
-    return;
-  }
-  if (outcome.status === "queued") {
-    result.queued += 1;
-    logWarn(`${event}_queued`, { memberId, error: outcome.error });
-    return;
-  }
-  result.failed += 1;
-  logError(`${event}_failed`, outcome.error, { memberId });
-  // Auth/config failures would fail every remaining member identically: stop
-  // the batch immediately instead of hammering dead providers 250 times.
-  if (outcome.code && isProviderAbortCode(outcome.code)) {
-    result.aborted = true;
-    result.error = typeof outcome.error === "string" ? outcome.error : "Notification authentication failed";
-  } else if (!result.error) {
-    result.error = typeof outcome.error === "string" ? outcome.error : "Some reminders failed";
-  }
-}
-
-async function saveSmsRunStats(env, result) {
-  try {
-    await saveSystemSettings(env, {
-      sms_last_run_at: new Date().toISOString(),
-      sms_last_run_sent: String(result.sent),
-      sms_last_run_failed: String(result.failed),
-      sms_last_run_queued: String(result.queued),
-      sms_last_run_skipped: String(result.skipped),
-      sms_last_run_error: result.error ? String(result.error).slice(0, 240) : "",
-    });
-  } catch (error) {
-    logError("save_sms_run_stats_failed", error);
-  }
-}
-
-export function reminderWindowParams(fromDate = new Date()) {
+async function membersDueInThreeDays(env, today = isoDateInTimeZone()) {
+  const oldestDueDate = isoDateInTimeZone(addDays(new Date(`${today}T12:00:00+05:30`), -(REMINDER_CATCHUP_DAYS - 3)));
+  const latestDueDate = isoDateInTimeZone(addDays(new Date(`${today}T12:00:00+05:30`), 3));
   const params = new URLSearchParams({
     select: "*",
-    sms_sent_3days: "eq.false",
-    status: "eq.Active",
-  });
-  params.set("membership_due", `gte.${isoDateInTimeZone(addDays(fromDate, REMINDER_WINDOW_START_DAYS))}`);
-  params.append("membership_due", `lte.${isoDateInTimeZone(addDays(fromDate, REMINDER_WINDOW_END_DAYS))}`);
-  return params;
-}
-
-export function dueTodayParams(fromDate = new Date()) {
-  return new URLSearchParams({
-    select: "*",
-    membership_due: `eq.${isoDateInTimeZone(fromDate)}`,
     status: "in.(Active,Expired)",
+    and: `(membership_due.gte.${oldestDueDate},membership_due.lte.${latestDueDate})`,
+    or: "(sms_reminder_opt_in.eq.true,whatsapp_reminder_opt_in.eq.true)",
   });
+  const rows = await supabaseJsonAll(env, `/members?${params.toString()}`);
+  return rows.map(mapMember);
 }
 
-export function winbackParams(fromDate = new Date()) {
+async function membersDueToday(env, today = isoDateInTimeZone()) {
+  const oldestDueDate = isoDateInTimeZone(addDays(new Date(`${today}T12:00:00+05:30`), -REMINDER_CATCHUP_DAYS));
   const params = new URLSearchParams({
     select: "*",
-    status: "eq.Expired",
-    sms_sent_winback: "eq.false",
+    status: "in.(Active,Expired)",
+    and: `(membership_due.gte.${oldestDueDate},membership_due.lte.${today})`,
+    or: "(sms_reminder_opt_in.eq.true,whatsapp_reminder_opt_in.eq.true)",
   });
-  params.set("membership_due", `lt.${isoDateInTimeZone(addDays(fromDate, -WINBACK_MIN_DAYS))}`);
-  params.append("membership_due", `gte.${isoDateInTimeZone(addDays(fromDate, -WINBACK_MAX_DAYS))}`);
-  return params;
-}
-
-// Overdue balance nudge: expired exactly 2 days ago and still owes money.
-// Date-anchored, so it fires exactly once per member with no flag column.
-// Unlike the renewal sweeps this covers ALL plan lengths: owed money is owed.
-export function balanceOverdueParams(fromDate = new Date()) {
-  return new URLSearchParams({
-    select: "*",
-    status: "eq.Expired",
-    membership_due: `eq.${isoDateInTimeZone(addDays(fromDate, -2))}`,
-    payment_status: "in.(Pending,Partially Paid)",
-    balance_amount: "gt.0",
-  });
-}
-
-export function createWinbackText(member) {
-  return `Hi ${member.name}, your Fitness World plan ended on ${formatDisplayDateIST(member.membershipDue)}. We miss you at the gym - renew today and restart training. - Fitness World`;
-}
-
-async function membersNeedingReminder(env) {
-  const rows = await supabaseJson(env, `/members?${reminderWindowParams().toString()}`);
+  const rows = await supabaseJsonAll(env, `/members?${params.toString()}`);
   return rows.map(mapMember);
 }
 
-async function membersDueToday(env) {
-  const rows = await supabaseJson(env, `/members?${dueTodayParams().toString()}`);
-  return rows.map(mapMember);
-}
-
-async function membersNeedingWinback(env) {
-  const rows = await supabaseJson(env, `/members?${winbackParams().toString()}`);
-  return rows.map(mapMember);
-}
-
-async function membersNeedingBalanceNudge(env) {
-  const rows = await supabaseJson(env, `/members?${balanceOverdueParams().toString()}`);
-  return rows.map(mapMember);
-}
-
-async function markWinbackSent(env, memberId) {
-  await supabaseJson(env, `/members?id=eq.${encodeURIComponent(memberId)}`, {
-    method: "PATCH",
-    body: JSON.stringify({ sms_sent_winback: true }),
-  });
-}
-
-export function createDueDayReminderText(member) {
-  const when = formatDisplayDateIST(member.membershipDue);
-  if (member.status === "Expired") {
-    return `Hi ${member.name}, your Fitness World plan ended on ${when}. Please renew to restart training. - Fitness World`;
+async function deliverReminderChannel(env, member, reminderType, channel, scheduledFor, message) {
+  if (!member.ownerUserId) {
+    logWarn("reminder_delivery_missing_owner", { memberId: member.id, reminderType, channel });
+    return false;
   }
-  return `Hi ${member.name}, your Fitness World membership expires today (${when}). Please renew to continue. - Fitness World`;
+
+  const claims = await supabaseJson(env, "/rpc/claim_notification_delivery", {
+    method: "POST",
+    body: JSON.stringify({
+      p_owner_user_id: member.ownerUserId,
+      p_member_id: member.id,
+      p_reminder_type: reminderType,
+      p_channel: channel,
+      p_scheduled_for: scheduledFor,
+    }),
+  });
+  const claim = Array.isArray(claims) ? claims[0] : null;
+  if (!claim?.delivery_id || !claim.lease_token) return false;
+
+  let providerRequestId = null;
+  let sendError = null;
+  try {
+    providerRequestId = channel === "sms"
+      ? await sendSms(env, member.phone, message, null, member.ownerUserId)
+      : await sendWhatsApp(env, member.phone, message, claim.delivery_id);
+    if (providerRequestId === "skipped_disabled") {
+      throw new ApiError(503, "NOTIFICATION_CHANNEL_DISABLED", "The notification channel is disabled");
+    }
+  } catch (error) {
+    sendError = error;
+  }
+
+  const finished = await supabaseJson(env, "/rpc/finish_notification_delivery", {
+    method: "POST",
+    body: JSON.stringify({
+      p_delivery_id: claim.delivery_id,
+      p_lease_token: claim.lease_token,
+      p_succeeded: sendError === null,
+      p_ambiguous: Boolean(sendError?.deliveryUnknown),
+      p_retryable: Boolean(sendError?.deliveryRetryable),
+      p_provider_request_id: providerRequestId,
+      p_error_code: sendError?.code ?? (sendError ? "PROVIDER_SEND_FAILED" : null),
+    }),
+  });
+  if (finished !== true) {
+    logWarn("reminder_delivery_lease_lost", { deliveryId: claim.delivery_id, memberId: member.id, channel });
+    return false;
+  }
+
+  if (sendError) {
+    logWarn("reminder_delivery_failed", {
+      deliveryId: claim.delivery_id,
+      memberId: member.id,
+      reminderType,
+      channel,
+      errorCode: sendError.code ?? "PROVIDER_SEND_FAILED",
+      ambiguous: Boolean(sendError.deliveryUnknown),
+    });
+    return false;
+  }
+
+  if (reminderType === "renewal_3day") {
+    try {
+      await markThreeDayReminderSent(env, member.id, member.ownerUserId);
+    } catch {
+      logWarn("reminder_status_projection_failed", { memberId: member.id, channel });
+    }
+  }
+  logInfo("reminder_delivery_sent", { deliveryId: claim.delivery_id, memberId: member.id, reminderType, channel });
+  return true;
 }
 
-async function markReminderSent(env, memberId) {
-  await supabaseJson(env, `/members?id=eq.${encodeURIComponent(memberId)}`, {
+function createDueDayReminderText(member, today = isoDateInTimeZone()) {
+  const balanceNotice = member.balanceAmount > 0
+    ? ` There is also an outstanding balance of ₹${Number(member.balanceAmount).toLocaleString("en-IN", { maximumFractionDigits: 0 })}.`
+    : "";
+  const dueText = member.membershipDue < today
+    ? `your Fitness World membership expired on ${member.membershipDue}`
+    : `your Fitness World membership expires today (${member.membershipDue})`;
+  return `Hi ${member.name}, ${dueText}.${balanceNotice} Please contact your trainer about the next plan. - Fitness World`;
+}
+
+async function markThreeDayReminderSent(env, memberId, ownerUserId) {
+  await supabaseJson(env, `/members?id=eq.${encodeURIComponent(memberId)}&owner_user_id=eq.${encodeURIComponent(ownerUserId)}`, {
     method: "PATCH",
     body: JSON.stringify({ sms_sent_3days: true }),
   });
 }
 
 async function keepSupabaseAlive(env) {
-  // Errors propagate so /developer/ping-db reports truthfully; the scheduled
-  // caller already wraps this in try/catch.
-  await supabaseJson(env, "/members?select=id&limit=1");
-}
-
-async function smsStatus(env, includeSecrets = true) {
-  const settings = await getSystemSettings(env, { required: true });
-  // Trainers learn working/not-working only: usernames, URLs, device ids and
-  // session ids never leave the backend for non-developers.
-  const secret = (value) => (includeSecrets ? value : "");
-  const smsEnabled = settings.sms_enabled !== "false";
-  const smsgateConfigured = Boolean(
-    (settings.smsgate_username || env.SMSGATE_USERNAME) && (settings.smsgate_password || env.SMSGATE_PASSWORD),
-  );
-  const waEnabled = settings.wa_enabled === "true";
-  const emailEnabled = settings.email_enabled !== "false";
-  return {
-    smsEnabled,
-    smsConfigured: smsgateConfigured && smsEnabled,
-    smsgateConfigured: smsgateConfigured && smsEnabled,
-    waEnabled,
-    waConfigured: waSendingConfigured(env, settings) && waEnabled,
-    emailEnabled,
-    emailConfigured: emailSendingConfigured(env, settings) && emailEnabled,
-    settings: {
-      sms_enabled: settings.sms_enabled ?? "true",
-      smsgate_username: secret(settings.smsgate_username ?? (env.SMSGATE_USERNAME ?? "")),
-      smsgate_password: "",
-      smsgate_password_configured: Boolean(settings.smsgate_password || env.SMSGATE_PASSWORD),
-      smsgate_device_id: secret(settings.smsgate_device_id ?? (env.SMSGATE_DEVICE_ID ?? "")),
-      smsgate_sim_number: secret(settings.smsgate_sim_number ?? (env.SMSGATE_SIM_NUMBER ?? "")),
-      sms_auto_reminder_paused: settings.sms_auto_reminder_paused ?? "false",
-      wa_enabled: settings.wa_enabled ?? "false",
-      wa_base_url: secret(settings.wa_base_url ?? (env.WA_BASE_URL ?? "")),
-      wa_api_key: "",
-      wa_api_key_configured: Boolean(settings.wa_api_key || env.WA_API_KEY),
-      wa_session_id: secret(settings.wa_session_id ?? (env.WA_SESSION_ID ?? "")),
-      email_enabled: settings.email_enabled ?? "true",
-      appscript_url: secret(settings.appscript_url ?? (env.APPSCRIPT_URL ?? "")),
-      appscript_secret: "",
-      appscript_secret_configured: Boolean(settings.appscript_secret || env.APPSCRIPT_SECRET),
-      notify_channel_order: secret(settings.notify_channel_order ?? "sms,email"),
-    },
-  };
-}
-
-// Enabling SMS without credentials guarantees SMS_NOT_CONFIGURED on every
-// send: reject it here with the merged (saved + incoming + env) truth.
-async function assertSmsCredsWhenEnabling(env, body) {
-  const enabling = body && typeof body === "object" && String(body.sms_enabled) === "true";
-  if (!enabling) {
-    return;
+  // Ping Supabase
+  try {
+    await supabaseJson(env, "/members?select=id&limit=1");
+  } catch (err) {
+    logWarn("keep_supabase_alive_failed", { error: err instanceof Error ? err.message : String(err) });
   }
-  const settings = await getSystemSettings(env);
-  const username = String(body.smsgate_username ?? settings.smsgate_username ?? env.SMSGATE_USERNAME ?? "").trim();
-  const password = String(body.smsgate_password ?? settings.smsgate_password ?? env.SMSGATE_PASSWORD ?? "").trim();
-  if (!username || !password) {
-    throw new ApiError(400, "INVALID_INPUT", "Add the SMSGate username and password before enabling SMS");
+
+}
+
+async function recordMessageEvent(env, ownerUserId, memberId, channel, outcome, providerRequestId, errorCode) {
+  try {
+    await supabaseJson(env, "/rpc/record_notification_message_event", {
+      method: "POST",
+      body: JSON.stringify({
+        p_owner_user_id: ownerUserId,
+        p_member_id: memberId,
+        p_channel: channel,
+        p_outcome: outcome,
+        p_provider_request_id: providerRequestId,
+        p_error_code: errorCode,
+      }),
+    });
+  } catch (error) {
+    // Sending has already happened; a ledger write failure must not invite a duplicate retry.
+    logWarn("manual_message_ledger_write_failed", {
+      memberId,
+      channel,
+      outcome,
+      errorCode: error instanceof ApiError ? error.code : "MESSAGE_LEDGER_WRITE_FAILED",
+    });
   }
 }
 
-export function validateSmsSettingsInput(body) {
-  if (!body || typeof body !== "object") {
-    throw new ApiError(400, "INVALID_INPUT", "Settings are required");
-  }
-  const out = {};
-  if (body.sms_enabled !== undefined) {
-    out.sms_enabled = assertFlag(body.sms_enabled, "sms_enabled");
-  }
-  for (const key of ["smsgate_username", "smsgate_password", "smsgate_device_id"]) {
-    if (body[key] !== undefined) {
-      const value = String(body[key]).trim();
-      if (value.length > 200) {
-        throw new ApiError(400, "INVALID_INPUT", `${key} is too long`);
-      }
-      out[key] = value;
+async function sendTwilioSms(accountSid, authToken, fromNumber, targetPhone, message) {
+  let formattedPhone = targetPhone.replace(/\D/g, "");
+  if (!formattedPhone.startsWith("+")) {
+    if (formattedPhone.length === 10) {
+      formattedPhone = "+91" + formattedPhone;
+    } else {
+      formattedPhone = "+" + formattedPhone;
     }
   }
-  if (body.smsgate_sim_number !== undefined) {
-    const value = String(body.smsgate_sim_number).trim();
-    if (value && !/^\d{1,2}$/.test(value)) {
-      throw new ApiError(400, "INVALID_INPUT", "SIM number must be digits");
-    }
-    out.smsgate_sim_number = value;
+
+  const twilioUrl = `https://api.twilio.com/2010-04-01/Accounts/${accountSid}/Messages.json`;
+  const formData = new URLSearchParams();
+  formData.append("From", fromNumber);
+  formData.append("To", formattedPhone);
+  formData.append("Body", message);
+
+  const authHeader = "Basic " + btoa(`${accountSid}:${authToken}`);
+
+  let response;
+  try {
+    response = await fetch(twilioUrl, {
+      method: "POST",
+      headers: {
+        "Authorization": authHeader,
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body: formData.toString(),
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch {
+    const error = new ApiError(503, "SMS_DELIVERY_UNKNOWN", "SMS provider response was not received");
+    error.deliveryUnknown = true;
+    throw error;
   }
-  if (body.sms_auto_reminder_paused !== undefined) {
-    out.sms_auto_reminder_paused = assertFlag(body.sms_auto_reminder_paused, "sms_auto_reminder_paused");
+
+  const payload = await safeJson(response);
+  if (!response.ok) {
+    const error = new ApiError(response.status >= 500 ? 503 : 502, "TWILIO_SMS_REJECTED", `Twilio rejected the SMS request (${response.status})`);
+    error.deliveryUnknown = response.status >= 500;
+    throw error;
   }
-  if (body.db_keep_alive_enabled !== undefined) {
-    out.db_keep_alive_enabled = assertFlag(body.db_keep_alive_enabled, "db_keep_alive_enabled");
-  }
-  if (body.trainer_emails_extra !== undefined) {
-    const pieces = String(body.trainer_emails_extra)
-      .split(",")
-      .map((piece) => piece.trim())
-      .filter(Boolean);
-    if (pieces.some((piece) => !/^\S+@\S+\.\S+$/.test(piece))) {
-      throw new ApiError(400, "INVALID_INPUT", "trainer_emails_extra must be a comma-separated list of emails");
-    }
-    out.trainer_emails_extra = pieces.join(", ");
-  }
-  if (body.wa_enabled !== undefined) {
-    out.wa_enabled = assertFlag(body.wa_enabled, "wa_enabled");
-  }
-  if (body.email_enabled !== undefined) {
-    out.email_enabled = assertFlag(body.email_enabled, "email_enabled");
-  }
-  if (body.wa_base_url !== undefined) {
-    const value = String(body.wa_base_url).trim().replace(/\/$/, "");
-    if (value.length > 300 || (value && !/^https?:\/\/.+\..+/.test(value))) {
-      throw new ApiError(400, "INVALID_INPUT", "WhatsApp server URL must be a valid http(s) URL");
-    }
-    out.wa_base_url = value;
-  }
-  for (const key of ["wa_api_key", "wa_session_id", "appscript_secret"]) {
-    if (body[key] !== undefined) {
-      const value = String(body[key]).trim();
-      if (value.length > 300) {
-        throw new ApiError(400, "INVALID_INPUT", `${key} is too long`);
-      }
-      out[key] = value;
-    }
-  }
-  if (body.appscript_url !== undefined) {
-    const value = String(body.appscript_url).trim();
-    if (value.length > 300 || (value && !/^https:\/\/.+/.test(value))) {
-      throw new ApiError(400, "INVALID_INPUT", "Apps Script URL must be a valid https URL");
-    }
-    out.appscript_url = value;
-  }
-  if (body.notify_channel_order !== undefined) {
-    const order = String(body.notify_channel_order)
-      .split(",")
-      .map((entry) => entry.trim().toLowerCase())
-      .filter((entry, index, all) => NOTIFY_CHANNELS.has(entry) && all.indexOf(entry) === index);
-    if (order.length === 0) {
-      throw new ApiError(400, "INVALID_INPUT", "Channel order must list at least one of: whatsapp, sms, email");
-    }
-    out.notify_channel_order = order.join(",");
-  }
-  return out;
+
+  return payload.sid ?? "sent";
 }
 
-function assertFlag(value, label) {
-  const text = String(value);
-  if (text !== "true" && text !== "false") {
-    throw new ApiError(400, "INVALID_INPUT", `${label} must be true or false`);
-  }
-  return text;
-}
-
-export async function resolveSmsProviders(env, settings) {
-  if (settings.sms_enabled === "false") {
-    throw new ApiError(503, "SMS_DISABLED", "SMS sending is disabled in system settings");
-  }
-
-  const smsgate = {
-    username: settings.smsgate_username || env.SMSGATE_USERNAME,
-    password: await decryptStoredSecret(env, settings.smsgate_password || env.SMSGATE_PASSWORD),
-    deviceId: settings.smsgate_device_id || env.SMSGATE_DEVICE_ID,
-    simNumber: settings.smsgate_sim_number || env.SMSGATE_SIM_NUMBER,
-  };
-
-  if (!smsgate.username || !smsgate.password) {
-    throw new ApiError(503, "SMS_NOT_CONFIGURED", "SMSGate is not configured. Add the gym phone's SMSGate cloud username and password in the developer console.");
-  }
-
-  return { smsgate };
-}
-
-function waSendingConfigured(env, settings) {
-  return Boolean((settings.wa_base_url || env.WA_BASE_URL) && (settings.wa_api_key || env.WA_API_KEY) && (settings.wa_session_id || env.WA_SESSION_ID));
-}
-
-async function resolveWaProvider(env, settings) {
-  if (settings.wa_enabled === "false") {
-    throw new ApiError(503, "WA_DISABLED", "WhatsApp sending is disabled in system settings");
-  }
-  const plan = {
-    baseUrl: (settings.wa_base_url || env.WA_BASE_URL || "").trim().replace(/\/$/, "").replace(/\/api$/, ""),
-    apiKey: await decryptStoredSecret(env, settings.wa_api_key || env.WA_API_KEY),
-    sessionId: (settings.wa_session_id || env.WA_SESSION_ID || "").trim(),
-  };
-  if (!plan.baseUrl || !plan.apiKey || !plan.sessionId) {
-    throw new ApiError(503, "WA_NOT_CONFIGURED", "WhatsApp is not configured. Add the OpenWA server URL, API key, and session id in Settings → Notifications.");
-  }
-  return plan;
-}
-
-function emailSendingConfigured(env, settings) {
-  return Boolean((settings.appscript_url || env.APPSCRIPT_URL) && (settings.appscript_secret || env.APPSCRIPT_SECRET));
-}
-
-async function resolveEmailProvider(env, settings) {
-  if (settings.email_enabled === "false") {
-    throw new ApiError(503, "EMAIL_DISABLED", "Email sending is disabled in system settings");
-  }
-  const plan = {
-    url: (settings.appscript_url || env.APPSCRIPT_URL || "").trim(),
-    secret: await decryptStoredSecret(env, settings.appscript_secret || env.APPSCRIPT_SECRET),
-  };
-  if (!plan.url || !plan.secret) {
-    throw new ApiError(503, "EMAIL_NOT_CONFIGURED", "Email is not configured. Deploy the Apps Script mailer and add its URL and secret in Settings → Notifications.");
-  }
-  return plan;
-}
-
-// Smart channel order for automatic sends: first deliverable channel wins,
-// the rest are fallback. Defaults to SMS → Email (WhatsApp joins only
-// when the gym explicitly switches it on AND connects the OpenWA server).
-export function notifyChannelOrder(settings) {
-  const raw = String(settings?.notify_channel_order ?? "");
-  const order = raw
-    .split(",")
-    .map((entry) => entry.trim().toLowerCase())
-    .filter((entry, index, all) => NOTIFY_CHANNELS.has(entry) && all.indexOf(entry) === index);
-  return order.length > 0 ? order : [...DEFAULT_CHANNEL_ORDER];
-}
-
-// A channel is live for automatic sends only when it is switched on AND has
-// credentials. WhatsApp additionally defaults to off: it joins only after the
-// gym explicitly enables it.
-export function isNotifyChannelLive(env, settings, entry) {
-  if (entry === "whatsapp") {
-    return settings.wa_enabled === "true" && waSendingConfigured(env, settings);
-  }
-  if (entry === "email") {
-    return settings.email_enabled !== "false" && emailSendingConfigured(env, settings);
-  }
-  return settings.sms_enabled !== "false" && smsSendingConfigured(env, settings);
-}
-
-const ENC_SECRET_PREFIX = "enc:v1:";
-
-async function secretAesKey(env) {
-  if (!env.SMS_SECRET_KEY) {
-    return null;
-  }
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(env.SMS_SECRET_KEY));
+async function smsCredentialKey(env) {
+  const secret = env.SMS_CREDENTIALS_KEY || env.SUPABASE_SERVICE_ROLE_KEY || env.SUPABASE_SECRET_KEY;
+  if (!secret) throw new ApiError(503, "SMS_KEY_UNAVAILABLE", "SMS credential storage is unavailable.");
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(secret));
   return crypto.subtle.importKey("raw", digest, "AES-GCM", false, ["encrypt", "decrypt"]);
 }
 
-function bytesToBase64(bytes) {
-  let binary = "";
-  for (const byte of bytes) {
-    binary += String.fromCharCode(byte);
-  }
-  return btoa(binary);
-}
-
-function base64ToBytes(text) {
-  const binary = atob(text);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes;
-}
-
-export async function encryptStoredSecret(env, plaintext) {
-  const key = await secretAesKey(env);
-  if (!key) {
-    // Fail closed: silently storing secrets in plaintext is worse than an
-    // error. The deploy checklist sets SMS_SECRET_KEY before saving settings.
-    throw new ApiError(500, "SMS_SECRET_KEY_MISSING", "Set SMS_SECRET_KEY before saving passwords or API keys");
-  }
+async function encryptSmsGate(env, credentials, owner) {
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const cipher = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, new TextEncoder().encode(plaintext)));
-  const combined = new Uint8Array(iv.length + cipher.length);
-  combined.set(iv);
-  combined.set(cipher, iv.length);
-  return `${ENC_SECRET_PREFIX}${bytesToBase64(combined)}`;
+  const encrypted = await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: new TextEncoder().encode(owner) },
+    await smsCredentialKey(env), new TextEncoder().encode(JSON.stringify(credentials)));
+  return btoa(String.fromCharCode(...iv, ...new Uint8Array(encrypted)));
 }
 
-export async function decryptStoredSecret(env, stored) {
-  if (!stored || !stored.startsWith(ENC_SECRET_PREFIX)) {
-    return stored;
-  }
-  const key = await secretAesKey(env);
-  if (!key) {
-    throw new ApiError(500, "SMS_SECRET_KEY_MISSING", "SMS credentials cannot be decrypted without SMS_SECRET_KEY");
-  }
-  const combined = base64ToBytes(stored.slice(ENC_SECRET_PREFIX.length));
-  const iv = combined.slice(0, 12);
-  const cipher = combined.slice(12);
-  const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, cipher);
-  return new TextDecoder().decode(plain);
-}
-
-export function normalizeTargetPhone(phone) {
-  const targetPhone = String(phone ?? "").replace(/\D/g, "").slice(-10);
-  if (targetPhone.length !== 10) {
-    throw new ApiError(400, "INVALID_PHONE", "Phone number must be a valid 10-digit number");
-  }
-  return targetPhone;
-}
-
-class SmsProviderError extends Error {
-  constructor(message, options = {}) {
-    super(message);
-    this.status = options.status ?? 0;
-    this.code = options.code ?? "SMS_SEND_FAILED";
-    // retryable: worth trying again later (network, timeout, 429, 5xx).
-    this.retryable = options.retryable ?? false;
-    // unknownOutcome: the request may have reached SMSGate (timeout / dropped
-    // connection). The caller must verify via GET message state before any
-    // re-post, otherwise the member could receive the SMS twice.
-    this.unknownOutcome = options.unknownOutcome ?? false;
-    // deferRetry: verified nothing, but re-posting right now is unsafe —
-    // leave it for the retry sweep instead of risking a duplicate.
-    this.deferRetry = options.deferRetry ?? false;
-    // failedState: SMSGate verified the earlier post as Failed/Cancelled.
-    // The id is burned — the row must record it so the next attempt mints
-    // a fresh id instead of re-posting a dead one.
-    this.failedState = options.failedState ?? null;
-    this.retryAfterMs = options.retryAfterMs ?? 0;
-  }
-}
-
-export function parseRetryAfterMs(value) {
-  if (!value) return 0;
-  const seconds = Number(value);
-  if (Number.isFinite(seconds) && seconds >= 0) {
-    return Math.min(seconds, 60) * 1000;
-  }
-  const dateMs = Date.parse(value);
-  if (!Number.isNaN(dateMs)) {
-    return Math.min(Math.max(dateMs - Date.now(), 0), 60_000);
-  }
-  return 0;
-}
-
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function smsgateAuthHeader(account) {
+async function workspaceSmsGate(env, owner) {
+  if (!owner) return null;
+  const rows = await supabaseJson(env, `/gym_smsgate_settings?select=encrypted_credentials&workspace_owner_user_id=eq.${encodeURIComponent(owner)}&limit=1`);
+  if (!rows?.[0]?.encrypted_credentials) return null;
   try {
-    return `Basic ${btoa(`${account.username}:${account.password}`)}`;
-  } catch {
-    throw new ApiError(400, "SMS_AUTH_FAILED", "SMSGate username or password uses characters Basic auth cannot encode — use Latin letters, digits, and symbols");
-  }
+    const bytes = Uint8Array.from(atob(rows[0].encrypted_credentials), c => c.charCodeAt(0));
+    const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: bytes.slice(0, 12), additionalData: new TextEncoder().encode(owner) },
+      await smsCredentialKey(env), bytes.slice(12));
+    return JSON.parse(new TextDecoder().decode(plain));
+  } catch { throw new ApiError(503, "SMSGATE_CREDENTIALS_UNAVAILABLE", "Saved SMSGate credentials cannot be read."); }
 }
 
-async function smsgateRequest(account, path, options = {}) {
-  const method = options.method ?? "GET";
-  let response;
-  try {
-    response = await fetch(`${SMSGATE_BASE_URL}${path}`, {
-      method,
-      headers: {
-        Authorization: smsgateAuthHeader(account),
-        ...(options.body ? { "Content-Type": "application/json" } : {}),
-      },
-      ...(options.body ? { body: options.body } : {}),
-      signal: AbortSignal.timeout(options.timeoutMs ?? SMS_FETCH_TIMEOUT_MS),
-    });
-  } catch (error) {
-    const timeout = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
-    throw new SmsProviderError(
-      timeout ? "SMSGate did not respond in time" : "Could not reach SMSGate",
-      { code: "SMS_SEND_FAILED", retryable: true, unknownOutcome: method === "POST" },
-    );
-  }
-
-  const data = await safeJson(response);
-  if (response.ok) {
-    return { status: response.status, data, headers: response.headers };
-  }
-
-  const serverMessage = typeof data?.message === "string" && data.message ? data.message : `SMSGate request failed (Status: ${response.status})`;
-  if (response.status === 401 || response.status === 403) {
-    throw new SmsProviderError("SMSGate rejected the username or password. Re-enter the gym phone's cloud credentials in SMS Setup.", {
-      status: response.status, code: "SMS_AUTH_FAILED", retryable: false,
-    });
-  }
-  if (response.status === 404) {
-    throw new SmsProviderError(serverMessage, { status: 404, code: "SMS_NOT_FOUND", retryable: false });
-  }
-  if (response.status === 409) {
-    // A re-post with an already-used client message id: the original send is
-    // what counts, so callers treat this as "verify state, do not re-post".
-    throw new SmsProviderError(serverMessage, { status: 409, code: "SMS_DUPLICATE_ID", retryable: false, unknownOutcome: true });
-  }
-  if (response.status === 429) {
-    throw new SmsProviderError("SMSGate is throttling requests. The message is queued for automatic retry.", {
-      status: 429, code: "SMS_RATE_LIMITED", retryable: true, retryAfterMs: parseRetryAfterMs(response.headers.get("retry-after")),
-    });
-  }
-  if (response.status >= 500) {
-    throw new SmsProviderError(serverMessage, { status: response.status, code: "SMS_SEND_FAILED", retryable: true });
-  }
-  throw new SmsProviderError(serverMessage, { status: response.status, code: "SMS_SEND_FAILED", retryable: false });
-}
-
-async function postSmsgateMessage(account, payload) {
-  const { data } = await smsgateRequest(account, "/messages", {
-    method: "POST",
-    body: JSON.stringify(payload),
-    timeoutMs: SMS_FETCH_TIMEOUT_MS,
-  });
-  return data?.id ?? payload.id ?? "sent";
-}
-
-async function getSmsgateMessageState(account, providerMessageId) {
-  try {
-    const { data } = await smsgateRequest(account, `/messages/${encodeURIComponent(providerMessageId)}`, {
-      method: "GET",
-      timeoutMs: SMS_STATE_CHECK_TIMEOUT_MS,
-    });
-    return data;
-  } catch (error) {
-    if (error instanceof SmsProviderError && error.code === "SMS_NOT_FOUND") {
-      return null;
-    }
-    throw error;
-  }
-}
-
-// ── WhatsApp channel (self-hosted OpenWA gateway) ───────────────────────────
-// API: POST {base}/api/sessions/{sessionId}/messages/send-text with
-// {chatId: "<digits>@c.us", text}, X-API-Key auth. 201 {messageId} means
-// accepted (same "handed over" semantics as SMSGate Pending).
-
-export function waChatId(targetPhone) {
-  const digits = String(targetPhone ?? "").replace(/\D/g, "");
-  const msisdn = digits.length === 10 ? `91${digits}` : digits;
-  if (!/^\d{11,15}$/.test(msisdn)) {
-    throw new ApiError(400, "INVALID_PHONE", "Phone number must be a valid 10-digit number");
-  }
-  return `${msisdn}@c.us`;
-}
-
-async function openwaRequest(plan, path, options = {}) {
-  const method = options.method ?? "GET";
-  let response;
-  try {
-    response = await fetch(`${plan.baseUrl}/api${path}`, {
-      method,
-      headers: {
-        "X-API-Key": plan.apiKey,
-        ...(options.body ? { "Content-Type": "application/json" } : {}),
-        ...(options.idempotencyKey ? { "Idempotency-Key": options.idempotencyKey } : {}),
-      },
-      ...(options.body ? { body: options.body } : {}),
-      signal: AbortSignal.timeout(options.timeoutMs ?? OPENWA_SEND_TIMEOUT_MS),
-    });
-  } catch (error) {
-    const timeout = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
-    // unknownOutcome is FALSE here (unlike SMSGate): every send carries an
-    // Idempotency-Key, so OpenWA deduplicates a re-post after a timeout.
-    throw new SmsProviderError(
-      timeout ? "WhatsApp server did not respond in time" : "Could not reach the WhatsApp server",
-      { code: "WA_SEND_FAILED", retryable: true },
-    );
-  }
-
-  const data = await safeJson(response);
-  if (response.ok) {
-    return { status: response.status, data, headers: response.headers };
-  }
-  const serverMessage = typeof data?.message === "string" && data.message ? data.message : `WhatsApp request failed (Status: ${response.status})`;
-  if (response.status === 401 || response.status === 403) {
-    throw new SmsProviderError("OpenWA rejected the API key. Check the key and its role in Settings → Notifications.", {
-      status: response.status, code: "WA_AUTH_FAILED", retryable: false,
-    });
-  }
-  if (response.status === 404) {
-    throw new SmsProviderError("OpenWA session not found. Check the session id and that the session exists.", {
-      status: 404, code: "WA_SESSION_MISSING", retryable: false,
-    });
-  }
-  if (response.status === 400) {
-    throw new SmsProviderError(serverMessage, { status: 400, code: "WA_INVALID_CHAT", retryable: false });
-  }
-  if (response.status === 409) {
-    throw new SmsProviderError("WhatsApp session is not ready. The message is queued for automatic retry.", {
-      status: 409, code: "WA_NOT_READY", retryable: true,
-    });
-  }
-  if (response.status === 429) {
-    throw new SmsProviderError("WhatsApp server is throttling requests. The message is queued for automatic retry.", {
-      status: 429, code: "WA_RATE_LIMITED", retryable: true, retryAfterMs: parseRetryAfterMs(response.headers.get("retry-after")),
-    });
-  }
-  if (response.status >= 500) {
-    throw new SmsProviderError(serverMessage, { status: response.status, code: "WA_SEND_FAILED", retryable: true });
-  }
-  throw new SmsProviderError(serverMessage, { status: response.status, code: "WA_SEND_FAILED", retryable: false });
-}
-
-async function postOpenwaText(plan, chatId, text, idempotencyKey) {
-  const { data } = await openwaRequest(plan, `/sessions/${encodeURIComponent(plan.sessionId)}/messages/send-text`, {
-    method: "POST",
-    body: JSON.stringify({ chatId, text, linkPreview: false }),
-    idempotencyKey,
-    timeoutMs: OPENWA_SEND_TIMEOUT_MS,
-  });
-  return typeof data?.messageId === "string" && data.messageId ? data.messageId : "sent";
-}
-
-export async function attemptOpenwaSend(env, settings, targetPhone, message, providerMessageId) {
-  const plan = await resolveWaProvider(env, settings);
-  const chatId = waChatId(targetPhone);
-  let lastError = null;
-  for (let attempt = 1; attempt <= SMS_SEND_MAX_ATTEMPTS; attempt += 1) {
-    try {
-      const requestId = await postOpenwaText(plan, chatId, message, providerMessageId);
-      return { requestId, providerState: "Accepted" };
-    } catch (error) {
-      lastError = error;
-      if (!(error instanceof SmsProviderError) || !error.retryable) {
-        break;
-      }
-      if (attempt < SMS_SEND_MAX_ATTEMPTS) {
-        await sleep(error.retryAfterMs > 0 ? error.retryAfterMs : SMS_SEND_BACKOFF_BASE_MS * 2 ** (attempt - 1));
-      }
-    }
-  }
-  if (lastError instanceof SmsProviderError) {
-    throw lastError;
-  }
-  throw new SmsProviderError("WhatsApp send failed", { code: "WA_SEND_FAILED", retryable: true });
-}
-
-// ── Email channel (owner-deployed Google Apps Script mailer) ────────────────
-// Contract (see appsscript/Code.gs): POST {secret, to, subject, text, key}
-// → {ok: true} | {ok: false, error}. The script dedupes on `key` for 24h via
-// CacheService, so retries after a timeout never double-send.
-
-export function normalizeEmailAddress(value) {
-  const email = String(value ?? "").trim().toLowerCase();
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) {
-    throw new ApiError(400, "INVALID_EMAIL", "A valid member email address is required");
-  }
-  return email;
-}
-
-async function postAppsScriptEmail(plan, to, subject, text, key, opts = {}) {
-  let response;
-  try {
-    response = await fetch(plan.url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        secret: plan.secret, to, subject, text, key,
-        ...(opts.html ? { html: opts.html, pdfName: opts.pdfName || `Receipt.pdf` } : {}),
-      }),
-      signal: AbortSignal.timeout(APPSCRIPT_SEND_TIMEOUT_MS),
-    });
-  } catch (error) {
-    const timeout = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
-    throw new SmsProviderError(
-      timeout ? "Email server did not respond in time" : "Could not reach the email server",
-      { code: "EMAIL_SEND_FAILED", retryable: true },
-    );
-  }
-  const data = await safeJson(response);
-  if (response.ok && data?.ok === true) {
-    return "sent";
-  }
-  const serverMessage = typeof data?.error === "string" && data.error ? data.error : `Email request failed (Status: ${response.status})`;
-  if (response.status === 401 || response.status === 403) {
-    throw new SmsProviderError("Email server rejected the secret. Check the Apps Script secret in Settings → Notifications.", {
-      status: response.status, code: "EMAIL_AUTH_FAILED", retryable: false,
-    });
-  }
-  if (response.status === 400) {
-    throw new SmsProviderError(serverMessage, { status: 400, code: "EMAIL_INVALID", retryable: false });
-  }
-  if (response.status === 429) {
-    throw new SmsProviderError("Email server is throttling requests. The message is queued for automatic retry.", {
-      status: 429, code: "EMAIL_RATE_LIMITED", retryable: true, retryAfterMs: parseRetryAfterMs(response.headers.get("retry-after")),
-    });
-  }
-  if (response.status >= 500 || !response.ok) {
-    const retryable = response.status >= 500 || response.status === 0;
-    throw new SmsProviderError(serverMessage, { status: response.status, code: "EMAIL_SEND_FAILED", retryable });
-  }
-  throw new SmsProviderError(serverMessage, { status: response.status, code: "EMAIL_SEND_FAILED", retryable: false });
-}
-
-export async function attemptEmailSend(env, settings, toEmail, subject, message, providerMessageId, opts = {}) {
-  const plan = await resolveEmailProvider(env, settings);
-  const to = normalizeEmailAddress(toEmail);
-  let lastError = null;
-  for (let attempt = 1; attempt <= SMS_SEND_MAX_ATTEMPTS; attempt += 1) {
-    try {
-      const requestId = await postAppsScriptEmail(plan, to, subject, message, providerMessageId, opts);
-      return { requestId, providerState: "Accepted" };
-    } catch (error) {
-      lastError = error;
-      if (!(error instanceof SmsProviderError) || !error.retryable) {
-        break;
-      }
-      if (attempt < SMS_SEND_MAX_ATTEMPTS) {
-        await sleep(error.retryAfterMs > 0 ? error.retryAfterMs : SMS_SEND_BACKOFF_BASE_MS * 2 ** (attempt - 1));
-      }
-    }
-  }
-  if (lastError instanceof SmsProviderError) {
-    throw lastError;
-  }
-  throw new SmsProviderError("Email send failed", { code: "EMAIL_SEND_FAILED", retryable: true });
-}
-
-// One logical send: retries transient failures with backoff and verifies
-// unknown outcomes against SMSGate before any re-post, so retries can never
-// double-send. Throws ApiError on failure.
-export async function attemptProviderSend(env, settings, targetPhone, message, providerMessageId) {
-  const plan = await resolveSmsProviders(env, settings);
-  const payload = buildSMSGatePayload(plan.smsgate, targetPhone, message, providerMessageId);
-
-  let lastError = null;
-  for (let attempt = 1; attempt <= SMS_SEND_MAX_ATTEMPTS; attempt += 1) {
-    try {
-      const requestId = await postSmsgateMessage(plan.smsgate, payload);
-      return { requestId, smsgateState: "Pending" };
-    } catch (error) {
-      lastError = error;
-      if (error instanceof SmsProviderError && error.code === "SMS_DUPLICATE_ID") {
-        // The id is a random UUID we generated, so a 409 means our own
-        // earlier post landed. Confirm the state: success states are
-        // accepted, but Failed/Cancelled must NEVER read as sent.
-        try {
-          const state = await getSmsgateMessageState(plan.smsgate, providerMessageId);
-          const verified = typeof state?.state === "string" ? state.state : "Pending";
-          if (SMSGATE_FAILED_STATES.has(verified)) {
-            throw new SmsProviderError("SMSGate reports the earlier post as failed; will retry with a fresh id", {
-              code: "SMS_PROVIDER_FAILED", retryable: true, failedState: verified,
-            });
-          }
-          return { requestId: providerMessageId, smsgateState: verified };
-        } catch (verifyError) {
-          if (verifyError instanceof SmsProviderError && verifyError.failedState) {
-            throw verifyError;
-          }
-          return { requestId: providerMessageId, smsgateState: "Pending" };
-        }
-      }
-      if (error instanceof SmsProviderError && error.failedState) {
-        // Burned id: stop re-posting it now; the recorded failed state makes
-        // the next attempt mint a fresh id.
-        break;
-      }
-      if (!(error instanceof SmsProviderError) || !error.retryable) {
-        break;
-      }
-      // The POST may have landed despite the failed response: check what
-      // SMSGate actually has before deciding to re-post.
-      if (error.unknownOutcome) {
-        try {
-          const state = await getSmsgateMessageState(plan.smsgate, providerMessageId);
-          if (state) {
-            const verified = typeof state.state === "string" ? state.state : "Pending";
-            if (SMSGATE_FAILED_STATES.has(verified)) {
-              throw new SmsProviderError("SMSGate reports the earlier post as failed; will retry with a fresh id", {
-                code: "SMS_PROVIDER_FAILED", retryable: true, failedState: verified,
-              });
-            }
-            return { requestId: providerMessageId, smsgateState: verified };
-          }
-          // 404: SMSGate never saw it, safe to re-post below.
-        } catch (verifyError) {
-          if (verifyError instanceof SmsProviderError && verifyError.failedState) {
-            throw verifyError;
-          }
-          // State check itself failed: outcome still unknown. Stop immediate
-          // retries; the outbox sweep will verify and finish this later.
-          throw new SmsProviderError("SMS send timed out before confirmation. The message is queued and will be verified automatically.", {
-            code: "SMS_SEND_UNKNOWN", retryable: true, unknownOutcome: true, deferRetry: true,
-          });
-        }
-      }
-      if (attempt < SMS_SEND_MAX_ATTEMPTS) {
-        await sleep(error.retryAfterMs > 0 ? error.retryAfterMs : SMS_SEND_BACKOFF_BASE_MS * 2 ** (attempt - 1));
-      }
-    }
-  }
-
-  if (lastError instanceof SmsProviderError) {
-    throw lastError;
-  }
-  throw new SmsProviderError("SMS send failed", { code: "SMS_SEND_FAILED", retryable: true });
-}
-
-function smsProviderErrorToApiError(error) {
-  if (error instanceof SmsProviderError) {
-    if (error.code === "SMS_AUTH_FAILED") {
-      return new ApiError(502, "SMS_AUTH_FAILED", error.message);
-    }
-    if (error.code === "SMS_RATE_LIMITED") {
-      return new ApiError(502, "SMS_RATE_LIMITED", error.message);
-    }
-    if (error.code === "SMS_SEND_UNKNOWN") {
-      return new ApiError(502, "SMS_SEND_UNKNOWN", error.message);
-    }
-    // WhatsApp / Email channel codes pass through unchanged (WA_AUTH_FAILED,
-    // WA_RATE_LIMITED, EMAIL_AUTH_FAILED, ...) so callers can tell channels
-    // apart for fallback and early-abort decisions.
-    if (typeof error.code === "string" && /^(WA|EMAIL)_/.test(error.code)) {
-      return new ApiError(502, error.code, error.message);
-    }
-    return new ApiError(502, "SMS_SEND_FAILED", error.message);
-  }
-  return new ApiError(502, "SMS_SEND_FAILED", error instanceof Error ? error.message : "SMS send failed");
-}
-
-// Auth/config failures abort a sweep batch: every remaining member would fail
-// identically, so stop instead of hammering dead providers.
-export function isProviderAbortCode(code) {
-  return code === "SMS_AUTH_FAILED" || code === "SMS_NOT_CONFIGURED" || code === "SMS_DISABLED"
-    || code === "WA_AUTH_FAILED" || code === "WA_NOT_CONFIGURED" || code === "WA_DISABLED" || code === "WA_SESSION_MISSING"
-    || code === "EMAIL_AUTH_FAILED" || code === "EMAIL_NOT_CONFIGURED" || code === "EMAIL_DISABLED";
-}
-
-async function sendSms(env, phone, message) {
-  const settings = await getSystemSettings(env);
-  const targetPhone = normalizeTargetPhone(phone);
-  const providerMessageId = crypto.randomUUID();
-  try {
-    const { requestId } = await attemptProviderSend(env, settings, targetPhone, message, providerMessageId);
-    return requestId;
-  } catch (err) {
-    logError("sms_send_failed", err, { provider: "smsgate" });
-    throw smsProviderErrorToApiError(err);
-  }
-}
-
-// ── SMS dispatch pipeline: persistent outbox + automatic retry ──────────────
-// Every send flows through dispatchSms: it dedups (clientRequestId), logs the
-// attempt to sms_logs, sends with retry, and queues anything that fails
-// transiently so the retry sweep delivers it later. Logging must never break
-// sending: if the sms_logs table is missing (migration unapplied) or
-// unreachable, sends still go out, only the audit row is skipped.
-
-async function smsLogsEnabled(env) {
-  const now = Date.now();
-  if (smsLogsProbe.available === true) {
-    return true;
-  }
-  if (smsLogsProbe.available === false && now - smsLogsProbe.checkedAt < 5 * 60 * 1000) {
-    return false;
-  }
-  try {
-    await supabaseJson(env, "/sms_logs?select=id&limit=1");
-    smsLogsProbe = { available: true, checkedAt: now };
-    return true;
-  } catch {
-    smsLogsProbe = { available: false, checkedAt: now };
-    return false;
-  }
-}
-
-function mapSmsLog(row) {
-  return {
-    id: row.id,
-    memberId: row.member_id ?? null,
-    memberName: row.members?.name ?? null,
-    phone: row.phone,
-    message: row.message,
-    kind: row.kind,
-    status: row.status,
-    provider: row.provider ?? "smsgate",
-    providerMessageId: row.provider_message_id ?? null,
-    smsgateState: row.smsgate_state ?? null,
-    attempts: Number(row.attempts ?? 0),
-    lastError: row.last_error ?? null,
-    lastErrorCode: row.last_error_code ?? null,
-    nextRetryAt: row.next_retry_at ?? null,
-    sentAt: row.sent_at ?? null,
-    onSentAction: row.on_sent_action ?? null,
-    emailHtml: row.email_html ?? null,
-    emailPdfName: row.email_pdf_name ?? null,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  };
-}
-
-const emailHtmlProbe = { checkedAt: 0, available: false };
-
-async function emailHtmlAvailable(env) {
-  const now = Date.now();
-  if (now - emailHtmlProbe.checkedAt < 5 * 60 * 1000) {
-    return emailHtmlProbe.available;
-  }
-  try {
-    await supabaseJson(env, "/sms_logs?select=email_html&limit=1");
-    emailHtmlProbe.checkedAt = now;
-    emailHtmlProbe.available = true;
-    return true;
-  } catch {
-    emailHtmlProbe.checkedAt = now;
-    emailHtmlProbe.available = false;
-    return false;
-  }
-}
-
-async function createSmsLog(env, entry) {
-  if (!(await smsLogsEnabled(env))) {
-    return null;
-  }
-  try {
-    const rows = await supabaseJson(env, "/sms_logs?select=*,members(name)", {
-      method: "POST",
-      headers: { Prefer: "return=representation" },
-      body: JSON.stringify(entry),
-    });
-    return rows?.[0] ? mapSmsLog(rows[0]) : null;
-  } catch (error) {
-    // 409: a concurrent caller already created this client_request_id (double
-    // tap / overlapping run). The existing row is the truth — never a second.
-    if (error instanceof ApiError && error.status === 409 && entry.client_request_id) {
-      return findSmsLogByClientRequestId(env, entry.client_request_id);
-    }
-    logError("sms_log_create_failed", error);
-    return null;
-  }
-}
-
-async function updateSmsLog(env, id, patch) {
-  if (!(await smsLogsEnabled(env))) {
-    return null;
-  }
-  try {
-    const rows = await supabaseJson(env, `/sms_logs?id=eq.${encodeURIComponent(id)}&select=*,members(name)`, {
-      method: "PATCH",
-      headers: { Prefer: "return=representation" },
-      body: JSON.stringify(patch),
-    });
-    return rows?.[0] ? mapSmsLog(rows[0]) : null;
-  } catch (error) {
-    logError("sms_log_update_failed", error, { logId: id });
-    return null;
-  }
-}
-
-async function findSmsLogByClientRequestId(env, clientRequestId) {
-  if (!clientRequestId || !(await smsLogsEnabled(env))) {
-    return null;
-  }
-  try {
-    const rows = await supabaseJson(env, `/sms_logs?select=*,members(name)&client_request_id=eq.${encodeURIComponent(clientRequestId)}&limit=1`);
-    return rows?.[0] ? mapSmsLog(rows[0]) : null;
-  } catch (error) {
-    logError("sms_log_lookup_failed", error);
-    return null;
-  }
-}
-
-async function getSmsLog(env, id) {
-  if (!(await smsLogsEnabled(env))) {
-    return null;
-  }
-  try {
-    const rows = await supabaseJson(env, `/sms_logs?select=*,members(name)&id=eq.${encodeURIComponent(id)}&limit=1`);
-    return rows?.[0] ? mapSmsLog(rows[0]) : null;
-  } catch (error) {
-    logError("sms_log_lookup_failed", error, { logId: id });
-    return null;
-  }
-}
-
-async function listSmsLogs(env, { status, limit, offset }) {
-  if (!(await smsLogsEnabled(env))) {
-    return [];
-  }
-  const params = new URLSearchParams({
-    select: "*,members(name)",
-    order: "created_at.desc",
-    limit: String(limit),
-    offset: String(offset),
-  });
-  if (status && status !== "all") {
-    params.set("status", `eq.${status}`);
-  }
-  const rows = await supabaseJson(env, `/sms_logs?${params.toString()}`);
-  return (rows ?? []).map(mapSmsLog);
-}
-
-async function claimDueSmsLogs(env, limit) {
-  if (!(await smsLogsEnabled(env))) {
-    return [];
-  }
-  const params = new URLSearchParams({
-    select: "*",
-    status: "eq.queued",
-    attempts: `lt.${SMS_RETRY_MAX_ATTEMPTS}`,
-    next_retry_at: `lte.${new Date().toISOString()}`,
-    order: "next_retry_at.asc",
-    limit: String(limit),
-  });
-  const rows = await supabaseJson(env, `/sms_logs?${params.toString()}`);
-  return (rows ?? []).map(mapSmsLog);
-}
-
-// Conditional lease: only the isolate whose write matches processes the row,
-// so overlapping isolates/cron ticks never work the same row concurrently.
-// The lease is just a pushed next_retry_at that success/failure paths
-// overwrite anyway; a dead worker's rows become due again after 5 minutes.
-async function claimSmsLogRow(env, row) {
-  const params = new URLSearchParams({
-    id: `eq.${row.id}`,
-    status: "eq.queued",
-    select: "id",
-  });
-  if (row.nextRetryAt) {
-    params.set("next_retry_at", `eq.${row.nextRetryAt}`);
-  }
-  const rows = await supabaseJson(env, `/sms_logs?${params.toString()}`, {
-    method: "PATCH",
-    headers: { Prefer: "return=representation" },
-    body: JSON.stringify({ next_retry_at: new Date(Date.now() + 5 * 60 * 1000).toISOString() }),
-  });
-  return (rows ?? []).length > 0;
-}
-
-export function retryDelayForAttempt(attemptsUsed) {
-  // attemptsUsed is 1-based (1 = first attempt just failed): the first delay
-  // is 5 min, growing to 24 h.
-  return SMS_RETRY_DELAYS_MS[Math.min(Math.max(attemptsUsed - 1, 0), SMS_RETRY_DELAYS_MS.length - 1)];
-}
-
-async function applyOnSentAction(env, action, memberId) {
-  if (!action || !memberId) {
-    return;
-  }
-  try {
-    if (action === "reminder_3day") {
-      await markReminderSent(env, memberId);
-    } else if (action === "winback") {
-      await markWinbackSent(env, memberId);
-    }
-  } catch (error) {
-    logError("sms_on_sent_action_failed", error, { action, memberId });
-  }
-}
-
-async function recordDuedayProgressSent(env, memberId) {
-  try {
-    const todayIst = isoDateInTimeZone();
-    const settings = await getSystemSettings(env);
-    let progress = { date: todayIst, sent: [] };
-    try {
-      const parsed = settings.sms_dueday_progress ? JSON.parse(settings.sms_dueday_progress) : null;
-      if (parsed && parsed.date === todayIst && Array.isArray(parsed.sent)) {
-        progress = parsed;
-      }
-    } catch {
-      progress = { date: todayIst, sent: [] };
-    }
-    if (!progress.sent.includes(memberId)) {
-      progress.sent.push(memberId);
-      await saveSystemSettings(env, { sms_dueday_progress: JSON.stringify({ date: todayIst, sent: progress.sent }) });
-    }
-  } catch (error) {
-    logError("sms_dueday_progress_failed", error, { memberId });
-  }
-}
-
-function isRetryableSendError(error) {
-  if (error instanceof SmsProviderError) {
-    return error.retryable;
-  }
-  if (error instanceof ApiError) {
-    return error.code === "SMS_SEND_FAILED" || error.code === "SMS_RATE_LIMITED" || error.code === "SMS_SEND_UNKNOWN";
-  }
-  return true;
-}
-
-// Attempt one outbox row. Returns { requestId, status: "sent"|"queued" }.
-// Throws ApiError only for terminal failures (bad credentials, SMS disabled,
-// invalid number, attempts exhausted) that need a human to act.
-async function attemptSmsLogRow(env, settings, row, targetPhone, message) {
-  const attemptsUsed = row.attempts + 1;
-  const provider = row.provider ?? "smsgate";
-  // A provider-reported failure is terminal for that provider id: the re-post
-  // is genuinely a new message, so it gets a fresh id. Every other case
-  // reuses the row's id so the provider recognizes retries (SMSGate client
-  // id, OpenWA Idempotency-Key, Apps Script dedupe key).
-  const providerMessageId = provider === "smsgate" && row.smsgateState && SMSGATE_FAILED_STATES.has(row.smsgateState)
-    ? crypto.randomUUID()
-    : (row.providerMessageId ?? crypto.randomUUID());
-  try {
-    let requestId;
-    let providerState;
-    if (provider === "openwa") {
-      ({ requestId, providerState } = await attemptOpenwaSend(env, settings, targetPhone, message, providerMessageId));
-    } else if (provider === "appscript") {
-      ({ requestId, providerState } = await attemptEmailSend(env, settings, targetPhone, emailSubjectForKind(row.kind), message, providerMessageId, { html: row.emailHtml ?? null, pdfName: row.emailPdfName ?? null }));
-    } else {
-      const sent = await attemptProviderSend(env, settings, targetPhone, message, providerMessageId);
-      requestId = sent.requestId;
-      providerState = sent.smsgateState;
-    }
-    await updateSmsLog(env, row.id, {
-      status: "sent",
-      provider_message_id: requestId,
-      smsgate_state: providerState,
-      attempts: attemptsUsed,
-      last_error: null,
-      last_error_code: null,
-      next_retry_at: null,
-      sent_at: new Date().toISOString(),
-    });
-    await applyOnSentAction(env, row.onSentAction, row.memberId);
-    if (row.kind === "reminder_dueday" && row.memberId) {
-      await recordDuedayProgressSent(env, row.memberId);
-    }
-    return { requestId, status: "sent", logId: row.id };
-  } catch (error) {
-    const apiError = error instanceof ApiError ? error : smsProviderErrorToApiError(error);
-    const retryable = isRetryableSendError(error) && attemptsUsed < SMS_RETRY_MAX_ATTEMPTS;
-    // A provider-verified failure burns this id: record it so the next
-    // attempt mints a fresh one instead of re-posting a dead id.
-    const failedState = error instanceof SmsProviderError && error.failedState ? error.failedState : null;
-    if (retryable) {
-      await updateSmsLog(env, row.id, {
-        status: "queued",
-        provider_message_id: providerMessageId,
-        ...(failedState ? { smsgate_state: failedState } : {}),
-        attempts: attemptsUsed,
-        last_error: apiError.message.slice(0, 500),
-        last_error_code: apiError.code,
-        next_retry_at: new Date(Date.now() + retryDelayForAttempt(attemptsUsed)).toISOString(),
-      });
-      logWarn("sms_dispatch_queued", { logId: row.id, attempts: attemptsUsed, code: apiError.code });
-      return { requestId: null, status: "queued", logId: row.id, error: apiError.message, code: apiError.code };
-    }
-    await updateSmsLog(env, row.id, {
-      status: "failed",
-      provider_message_id: providerMessageId,
-      attempts: attemptsUsed,
-      last_error: apiError.message.slice(0, 500),
-      last_error_code: apiError.code,
-      next_retry_at: null,
-    });
-    logError("sms_dispatch_failed", apiError, { logId: row.id, code: apiError.code });
-    throw apiError;
-  }
-}
-
-export function emailSubjectForKind(kind) {
-  switch (kind) {
-    case "receipt":
-      return "Fitness World payment receipt";
-    case "statement":
-      return "Fitness World dues statement";
-    case "winback":
-      return "We miss you at Fitness World";
-    case "test":
-      return "Fitness World test email";
-    case "reminder_3day":
-    case "reminder_dueday":
-    case "balance_overdue":
-      return "Fitness World membership reminder";
-    default:
-      return "Message from Fitness World";
-  }
-}
-
-async function dispatchSms(env, { phone, message, kind, memberId = null, clientRequestId = null, onSentAction = null, provider = "smsgate", emailHtml = null, emailPdfName = null }) {
-  const settings = await getSystemSettings(env);
-  const safeKind = SMS_LOG_KINDS.has(kind) ? kind : "manual";
-  const channel = provider === "openwa" ? "openwa" : provider === "appscript" ? "appscript" : "smsgate";
-
-  let targetPhone;
-  try {
-    targetPhone = channel === "appscript" ? normalizeEmailAddress(phone) : normalizeTargetPhone(phone);
-  } catch (error) {
-    await createSmsLog(env, {
-      member_id: memberId,
-      phone: String(phone ?? ""),
-      message,
-      kind: safeKind,
-      provider: channel,
-      status: "failed",
-      attempts: 0,
-      last_error: error.message,
-      last_error_code: channel === "appscript" ? "INVALID_EMAIL" : "INVALID_PHONE",
-      client_request_id: clientRequestId,
-      on_sent_action: onSentAction,
-    });
-    throw error;
-  }
-
-  // Terminal config errors (disabled / not configured) throw before any row.
-  let log = clientRequestId ? await findSmsLogByClientRequestId(env, clientRequestId) : null;
-  if (log && (log.status === "sent" || log.status === "delivered")) {
-    return { requestId: log.providerMessageId ?? "sent", status: "sent", duplicate: true, logId: log.id };
-  }
-  if (log && log.status === "queued" && log.nextRetryAt && Date.parse(log.nextRetryAt) > Date.now()) {
-    return { requestId: log.providerMessageId ?? null, status: "queued", duplicate: true, logId: log.id, error: log.lastError, code: log.lastErrorCode };
-  }
-  if (!log) {
-    // Rich email body rides on the row so retries re-send the PDF too.
-    const htmlOn = (emailHtml || emailPdfName) && await emailHtmlAvailable(env);
-    log = await createSmsLog(env, {
-      member_id: memberId,
-      phone: targetPhone,
-      message,
-      kind: safeKind,
-      provider: channel,
-      status: "queued",
-      attempts: 0,
-      provider_message_id: crypto.randomUUID(),
-      next_retry_at: new Date().toISOString(),
-      client_request_id: clientRequestId,
-      on_sent_action: onSentAction,
-      ...(htmlOn ? { email_html: emailHtml, email_pdf_name: emailPdfName } : {}),
-    });
-    if (log && htmlOn) {
-      log.emailHtml = emailHtml;
-      log.emailPdfName = emailPdfName;
-    }
-  }
-
-  // No outbox row (migration unapplied / DB hiccup): a direct send still gets
-  // one attempt, but a failure must surface as failed, never "queued" — with
-  // no row the retry sweep cannot cover it, so "queued" would lose the message
-  // while the UI promises an automatic retry.
-  if (!log) {
-    try {
-      const direct = channel === "openwa"
-        ? await attemptOpenwaSend(env, settings, targetPhone, message, crypto.randomUUID())
-        : channel === "appscript"
-          ? await attemptEmailSend(env, settings, targetPhone, emailSubjectForKind(safeKind), message, crypto.randomUUID(), { html: emailHtml, pdfName: emailPdfName })
-          : await attemptProviderSend(env, settings, targetPhone, message, crypto.randomUUID());
-      return { requestId: direct.requestId, status: "sent", duplicate: false, logId: null };
-    } catch (error) {
-      throw error instanceof ApiError ? error : smsProviderErrorToApiError(error);
-    }
-  }
-
-  const duplicate = Boolean(clientRequestId) && (log.attempts > 0 || log.status !== "queued");
-  const outcome = await attemptSmsLogRow(env, settings, { ...log, onSentAction: log.onSentAction ?? onSentAction }, targetPhone, message);
-  return { ...outcome, duplicate };
-}
-
-// Cron-safe wrapper: never throws, always tallies.
-async function dispatchReminder(env, input) {
-  try {
-    return await dispatchSms(env, input);
-  } catch (error) {
-    return {
-      status: "failed",
-      error: error instanceof Error ? error.message : "SMS send failed",
-      code: error instanceof ApiError ? error.code : "SMS_SEND_FAILED",
-    };
-  }
-}
-
-// Smart dispatch: tries channels in order (explicit channel or the saved
-// notify order) with fallback. A channel is abandoned only when it will NEVER
-// deliver (terminal failure: bad creds, bad number, not configured); a
-// sent/queued outcome stops the chain so the member is never double-messaged.
-// Each channel attempt gets its own outbox row (`${key}:${channel}`) so
-// per-channel dedup still holds and every attempt stays visible in history.
-// Channel policy (owner rule): email carries bills only (receipts,
-// statements) plus diagnostics; reminders and manual messages go over
-// SMS/WhatsApp only. Enforced here so no client can route around it.
-const EMAIL_OK_KINDS = new Set(["receipt", "statement", "test"]);
-
-async function dispatchSmart(env, { phone, email, message, kind, memberId = null, clientRequestId = null, onSentAction = null, channel = "auto", runState = null }) {
-  const settings = await getSystemSettings(env);
-  if (channel === "email" && !EMAIL_OK_KINDS.has(kind)) {
-    throw new ApiError(400, "EMAIL_BILLS_ONLY", "Email is only used for bills. Reminders go by SMS.");
-  }
-  const explicit = channel && channel !== "auto" && NOTIFY_CHANNELS.has(channel);
-  let order = (explicit ? [channel] : notifyChannelOrder(settings))
-    .filter((entry) => EMAIL_OK_KINDS.has(kind) || entry !== "email");
-  if (!explicit) {
-    // Auto never burns an attempt (or an outbox row) on a tool the gym
-    // switched off or never set up — it goes straight to the first live one.
-    // An explicit channel still attempts, so setup mistakes surface honestly.
-    order = order.filter((entry) => isNotifyChannelLive(env, settings, entry));
-  }
-  const dead = runState && runState.dead instanceof Set ? runState.dead : null;
-  let lastOutcome = null;
-  let tried = false;
-  for (const entry of order) {
-    if (dead && dead.has(entry)) {
-      continue;
-    }
-    const target = entry === "email" ? email : phone;
-    if (!target) {
-      continue;
-    }
-    tried = true;
-    const provider = entry === "whatsapp" ? "openwa" : entry === "email" ? "appscript" : "smsgate";
-    const outcome = await dispatchReminder(env, {
-      phone: target,
-      message,
-      kind,
-      memberId,
-      clientRequestId: clientRequestId ? `${clientRequestId}:${entry}` : null,
-      onSentAction,
-      provider,
-    });
-    if (outcome.status === "sent" || outcome.status === "queued") {
-      return { ...outcome, channel: entry, provider };
-    }
-    lastOutcome = outcome;
-    // Auth/config failures would fail every remaining member identically:
-    // skip this channel for the rest of the run.
-    if (dead && outcome.code && isProviderAbortCode(outcome.code)) {
-      dead.add(entry);
-    }
-  }
-  if (!tried) {
-    return { status: "failed", error: "No delivery channel is available for this member", code: "NO_CHANNEL" };
-  }
-  return {
-    status: "failed",
-    error: lastOutcome?.error ?? "Message could not be delivered",
-    code: lastOutcome?.code ?? "SEND_FAILED",
-    channel: null,
-  };
-}
-
-// Ask SMSGate what it actually has for this provider id and reconcile the
-// row. Returns "accepted" | "pending" | "failed" | "missing" | "unknown".
-// Read-only except for our own bookkeeping — it never sends.
-async function observeProviderState(env, account, row) {
-  if (!row.providerMessageId) {
-    return "missing";
-  }
-  let state;
-  try {
-    state = await getSmsgateMessageState(account, row.providerMessageId);
-  } catch {
-    return "unknown";
-  }
-  if (!state) {
-    return "missing";
-  }
-  const providerState = typeof state.state === "string" ? state.state : "";
-  if (SMSGATE_DELIVERED_STATES.has(providerState)) {
-    await updateSmsLog(env, row.id, {
-      status: "delivered",
-      smsgate_state: providerState,
-      last_error: null,
-      last_error_code: null,
-      next_retry_at: null,
-      sent_at: row.sentAt ?? new Date().toISOString(),
-    });
-    await applyOnSentAction(env, row.onSentAction, row.memberId);
-    return "accepted";
-  }
-  if (SMSGATE_SUCCESS_STATES.has(providerState)) {
-    await updateSmsLog(env, row.id, {
-      status: "sent",
-      smsgate_state: providerState,
-      last_error: null,
-      last_error_code: null,
-      next_retry_at: null,
-      sent_at: row.sentAt ?? new Date().toISOString(),
-    });
-    await applyOnSentAction(env, row.onSentAction, row.memberId);
-    if (row.kind === "reminder_dueday" && row.memberId) {
-      await recordDuedayProgressSent(env, row.memberId);
-    }
-    return "accepted";
-  }
-  if (SMSGATE_FAILED_STATES.has(providerState)) {
-    await updateSmsLog(env, row.id, {
-      smsgate_state: providerState,
-      last_error: "SMSGate reported the message as failed",
-      last_error_code: "SMS_PROVIDER_FAILED",
-    });
-    return "failed";
-  }
-  // Pending / Cancelling / unrecognized: SMSGate holds it, keep waiting.
-  // Distinct from accepted: still undelivered, must not count as sent.
-  await updateSmsLog(env, row.id, { smsgate_state: providerState || row.smsgateState });
-  return "pending";
-}
-
-async function runSmsRetrySweep(env) {
-  const result = { processed: 0, sent: 0, queued: 0, failed: 0, refreshed: 0, skipped: "no" };
-  const settings = await getSystemSettings(env);
+async function sendSms(env, phone, message, deliveryId = null, owner = null) {
+  let settings = await getSystemSettings(env);
+  const scoped = await workspaceSmsGate(env, owner);
+  if (scoped) settings = { ...settings, sms_provider: "smsgate", smsgate_username: scoped.username,
+    smsgate_password: scoped.password, smsgate_device_id: scoped.deviceId };
   if (settings.sms_enabled === "false") {
-    result.skipped = "disabled";
-    return result;
-  }
-  // Any-provider gate first: WhatsApp/Email rows must retry even when SMS
-  // itself is unconfigured.
-  if (!smsSendingConfigured(env, settings) && !waSendingConfigured(env, settings) && !emailSendingConfigured(env, settings)) {
-    result.skipped = "not-configured";
-    return result;
-  }
-  if (!(await smsLogsEnabled(env))) {
-    result.skipped = "no-outbox";
-    return result;
-  }
-  const lastRun = Date.parse(settings.sms_last_retry_run ?? "");
-  if (Number.isFinite(lastRun) && Date.now() - lastRun < SMS_RETRY_SWEEP_MIN_INTERVAL_MS) {
-    result.skipped = "throttled";
-    return result;
+    logInfo("sms_disabled_skipping", {});
+    return "skipped_disabled";
   }
 
-  // SMSGate plan is resolved lazily: WhatsApp/Email rows must still retry
-  // when SMS itself is unconfigured.
-  let smsgatePlan = null;
-  let smsgatePlanFailed = false;
-  async function smsPlan() {
-    if (!smsgatePlan && !smsgatePlanFailed) {
-      try {
-        smsgatePlan = (await resolveSmsProviders(env, settings)).smsgate;
-      } catch {
-        smsgatePlanFailed = true;
-      }
-    }
-    return smsgatePlan;
+  const smsProvider = settings.sms_provider || "fast2sms";
+  const smsgateUsername = settings.smsgate_username || env.SMSGATE_USERNAME;
+  const smsgatePassword = settings.smsgate_password || env.SMSGATE_PASSWORD;
+  const smsgateDeviceId = settings.smsgate_device_id || env.SMSGATE_DEVICE_ID;
+  const fast2SmsKey = settings.fast2sms_api_key || env.FAST2SMS_API_KEY;
+  const twilioSid = settings.twilio_account_sid || env.TWILIO_ACCOUNT_SID;
+  const twilioToken = settings.twilio_auth_token || env.TWILIO_AUTH_TOKEN;
+  const twilioFrom = settings.twilio_from_number || env.TWILIO_FROM_NUMBER;
+
+  const hasFast2Sms = Boolean(fast2SmsKey);
+  const hasTwilio = Boolean(twilioSid && twilioToken && twilioFrom);
+
+  if (smsProvider !== "smsgate" && !hasFast2Sms && !hasTwilio) {
+    throw new ApiError(503, "SMS_NOT_CONFIGURED", "The selected SMS provider is not configured.");
   }
 
-  const due = await claimDueSmsLogs(env, SMS_RETRY_SWEEP_BATCH);
-  for (const row of due) {
+  const cleanPhone = phone.replace(/\D/g, "");
+  const targetPhone = cleanPhone.slice(-10);
+  if (targetPhone.length !== 10) {
+    throw new ApiError(400, "INVALID_PHONE", `Phone number must be a valid 10-digit number (got: ${phone})`);
+  }
+
+  if (smsProvider === "smsgate") {
+    if (!smsgateUsername || !smsgatePassword || !smsgateDeviceId) throw new ApiError(503, "SMS_NOT_CONFIGURED", "SMSGate username, password and device ID are required.");
+    let response;
     try {
-      if (!(await claimSmsLogRow(env, row))) {
-        continue;
-      }
-      result.processed += 1;
-      const rowProvider = row.provider ?? "smsgate";
-      // SMSGate rows with a provider id may already be in SMSGate's hands
-      // (timeout on the first try): verify before any re-post so a retry
-      // never duplicates. WhatsApp/Email rows carry idempotency keys, so
-      // re-posting them is safe without a state check.
-      if (row.providerMessageId && rowProvider === "smsgate") {
-        const account = await smsPlan();
-        if (account) {
-          const observed = await observeProviderState(env, account, row);
-          if (observed === "accepted") {
-            result.sent += 1;
-            continue;
-          }
-          if (observed === "pending" || observed === "unknown") {
-            result.queued += 1;
-            continue;
-          }
-        }
-      }
-      const targetPhone = rowProvider === "appscript" ? normalizeEmailAddress(row.phone) : normalizeTargetPhone(row.phone);
-      const outcome = await attemptSmsLogRow(env, settings, row, targetPhone, row.message);
-      if (outcome.status === "sent") {
-        result.sent += 1;
-      } else {
-        result.queued += 1;
-      }
-    } catch (error) {
-      result.failed += 1;
-      logError("sms_retry_row_failed", error, { logId: row.id });
-      if (error instanceof ApiError && error.code && isProviderAbortCode(error.code)) {
-        break;
-      }
-    }
-    await sleep(SMS_BULK_PACING_MS);
+      response = await fetch("https://api.sms-gate.app/3rdparty/v1/messages", { method: "POST",
+        headers: { Authorization: `Basic ${btoa(`${smsgateUsername}:${smsgatePassword}`)}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ phoneNumbers: [`+91${targetPhone}`], deviceId: smsgateDeviceId, textMessage: { text: message }, ...(deliveryId ? { ttl: 3600 } : {}) }),
+        signal: AbortSignal.timeout(15_000) });
+    } catch { const error = new ApiError(503, "SMS_DELIVERY_UNKNOWN", "SMSGate response was not received"); error.deliveryUnknown = true; throw error; }
+    const payload = await safeJson(response);
+    if (!response.ok || payload?.error) throw new ApiError(response.status >= 500 ? 503 : 502, "SMSGATE_REJECTED", "SMSGate rejected the SMS request");
+    return payload?.id ?? payload?.messageId ?? "sent";
   }
 
-  // Delivery confirmation pass: refresh recently sent SMSGate rows (read-only,
-  // never re-posts) so the log shows true delivery, not just "handed over".
-  // WhatsApp/Email rows have no delivery-poll API wired, so they are skipped.
-  try {
-    const account = await smsPlan();
-    result.refreshed = account ? await refreshRecentSentLogs(env, account) : 0;
-  } catch (error) {
-    logError("sms_refresh_pass_failed", error);
-  }
-
-  try {
-    await saveSystemSettings(env, { sms_last_retry_run: new Date().toISOString(), sms_last_retry_sent: String(result.sent) });
-  } catch (error) {
-    logError("save_sms_retry_stats_failed", error);
-  }
-  return result;
-}
-
-async function refreshRecentSentLogs(env, account) {
-  const weekAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
-  const params = new URLSearchParams({
-    select: "*",
-    status: "eq.sent",
-    provider: "eq.smsgate",
-    sent_at: `gte.${weekAgo}`,
-    order: "sent_at.desc",
-    limit: "10",
-  });
-  // PostgREST neq excludes NULLs, so spell out "not yet confirmed delivered".
-  params.set("or", "(smsgate_state.is.null,smsgate_state.neq.Delivered)");
-  let rows;
-  try {
-    rows = await supabaseJson(env, `/sms_logs?${params.toString()}`);
-  } catch {
-    return 0;
-  }
-  let refreshed = 0;
-  for (const row of rows ?? []) {
-    const mapped = mapSmsLog(row);
-    if (!mapped.providerMessageId) {
-      continue;
-    }
-    const observed = await observeProviderState(env, account, mapped);
-    if (observed === "accepted" || observed === "pending") {
-      refreshed += 1;
-    } else if (observed === "failed" && mapped.attempts < SMS_RETRY_MAX_ATTEMPTS) {
-      // SMSGate says the send failed after we recorded success: requeue for a
-      // genuine recovery post (fresh provider id) on the next sweep.
-      await updateSmsLog(env, mapped.id, {
-        status: "queued",
-        next_retry_at: new Date(Date.now() + retryDelayForAttempt(mapped.attempts)).toISOString(),
+  // Helper to send via Fast2SMS
+  const tryFast2Sms = async () => {
+    if (!hasFast2Sms) throw new Error("Fast2SMS not configured");
+    let response;
+    try {
+      response = await fetch("https://www.fast2sms.com/dev/bulkV2", {
+        method: "POST",
+        headers: {
+          authorization: fast2SmsKey,
+          "Content-Type": "application/json",
+          ...(deliveryId ? { "X-F2S-Duplicate-Key": `fitness-world-receipt-${deliveryId}` } : {}),
+        },
+        body: JSON.stringify({
+          route: "q",
+          message,
+          language: "english",
+          numbers: targetPhone,
+          flash: 0,
+        }),
+        signal: AbortSignal.timeout(15_000),
       });
-      refreshed += 1;
+    } catch {
+      const error = new ApiError(503, "SMS_DELIVERY_UNKNOWN", "SMS provider response was not received");
+      error.deliveryUnknown = true;
+      throw error;
     }
-    await sleep(SMS_BULK_PACING_MS);
+
+    const payload = await safeJson(response);
+    if (!response.ok || payload?.return !== true) {
+      const errorMsg = typeof payload?.message === "string"
+        ? payload.message
+        : Array.isArray(payload?.message)
+          ? payload.message.join(", ")
+          : `Fast2SMS request failed (Status: ${response.status})`;
+      const error = new ApiError(response.status >= 500 ? 503 : 502, "FAST2SMS_REJECTED", errorMsg);
+      error.deliveryUnknown = response.status >= 500;
+      throw error;
+    }
+    return payload.request_id ?? "sent";
+  };
+
+  // Helper to send via Twilio
+  const tryTwilio = async () => {
+    if (!hasTwilio) throw new Error("Twilio not configured");
+    return await sendTwilioSms(twilioSid, twilioToken, twilioFrom, targetPhone, message);
+  };
+
+  if (smsProvider === "twilio") {
+    try {
+      return await tryTwilio();
+    } catch (err) {
+      if (err.deliveryUnknown) throw err;
+      logWarn("twilio_sms_rejected_trying_fast2sms", { errorCode: err.code ?? "TWILIO_SMS_REJECTED" });
+      if (hasFast2Sms) {
+        return await tryFast2Sms();
+      }
+      throw err;
+    }
+  } else {
+    // Default to Fast2SMS with Twilio as fallback
+    try {
+      return await tryFast2Sms();
+    } catch (err) {
+      if (err.deliveryUnknown) throw err;
+      logWarn("fast2sms_rejected_trying_twilio", { errorCode: err.code ?? "FAST2SMS_REJECTED" });
+      if (hasTwilio) {
+        return await tryTwilio();
+      }
+      throw err;
+    }
   }
-  return refreshed;
 }
 
-async function retrySmsLog(env, logId) {
+async function sendWhatsApp(env, phone, message, deliveryId = null, requiredProvider = null, receipt = null) {
   const settings = await getSystemSettings(env);
-  const row = await getSmsLog(env, logId);
-  if (!row) {
-    throw new ApiError(404, "SMS_LOG_NOT_FOUND", "Message log not found");
+  if (settings.whatsapp_enabled === "false") {
+    logInfo("whatsapp_disabled_skipping", {});
+    return "skipped_disabled";
   }
-  if (row.status === "sent" || row.status === "delivered") {
-    // Never resend a confirmed message from Retry: refresh its delivery state.
-    // Only SMSGate rows have a state API; other providers just re-read.
-    try {
-      if ((row.provider ?? "smsgate") === "smsgate" && row.providerMessageId) {
-        const plan = await resolveSmsProviders(env, settings);
-        await observeProviderState(env, plan.smsgate, row);
+  
+  const provider = resolveWhatsappProvider(settings, env);
+  if (requiredProvider && provider !== requiredProvider) {
+    const error = new ApiError(503, "WHATSAPP_GATEWAY_REQUIRED", "The gym’s WhatsApp gateway is unavailable");
+    error.deliveryRetryable = true;
+    throw error;
+  }
+  if (provider === "none") {
+    const error = new ApiError(503, "WHATSAPP_NOT_CONFIGURED", "WhatsApp alerts are disabled or not configured");
+    error.deliveryRetryable = Boolean(deliveryId);
+    throw error;
+  }
+
+  const cleanPhone = String(phone ?? "").replace(/\D/g, "");
+  const targetPhone = cleanPhone.length === 10 ? `91${cleanPhone}` : cleanPhone;
+  if (!/^[1-9]\d{7,14}$/.test(targetPhone)) {
+    throw new ApiError(400, "INVALID_PHONE", "Phone number must be a valid 10 to 15 digit international number.");
+  }
+  const formattedPhone = targetPhone;
+
+  if (provider === "self_hosted") {
+    const waGatewayUrl = resolveWaGatewayUrl(settings, env);
+    const waGatewayToken = resolveWaGatewayToken(settings, env);
+    
+    if (!waGatewayUrl || !waGatewayToken) {
+      const error = new ApiError(503, "WHATSAPP_NOT_CONFIGURED", "Self-hosted WhatsApp URL or Token is not configured");
+      error.deliveryRetryable = Boolean(deliveryId);
+      throw error;
+    }
+
+    const requestInit = {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${waGatewayToken}`,
+      },
+      body: JSON.stringify({ to: formattedPhone, message, ...(deliveryId ? { idempotencyKey: deliveryId } : {}), ...(receipt ? { receipt } : {}) }),
+      signal: AbortSignal.timeout(45_000),
+    };
+    let response;
+    let payload;
+    // Automated reminders carry a stable outbox ID. Repeating the same request is safe
+    // because the gateway persists and deduplicates that key before calling WhatsApp.
+    const attempts = deliveryId ? 2 : 1;
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      try {
+        response = await fetch(`${waGatewayUrl}${receipt ? "/send-receipt" : "/send"}`, requestInit);
+        payload = await safeJson(response);
+      } catch {
+        if (deliveryId && attempt + 1 < attempts) continue;
+        const error = new ApiError(503, deliveryId ? "WHATSAPP_GATEWAY_UNAVAILABLE" : "WHATSAPP_DELIVERY_UNKNOWN", "WhatsApp gateway did not return a delivery result");
+        if (deliveryId) error.deliveryRetryable = true;
+        else error.deliveryUnknown = true;
+        throw error;
       }
-    } catch (error) {
-      logWarn("sms_retry_refresh_failed", { logId, code: error instanceof ApiError ? error.code : "unknown" });
-    }
-    const fresh = (await getSmsLog(env, logId)) ?? row;
-    return { requestId: fresh.providerMessageId, status: fresh.status, refreshed: true, log: fresh };
-  }
-  const targetPhone = (row.provider ?? "smsgate") === "appscript" ? normalizeEmailAddress(row.phone) : normalizeTargetPhone(row.phone);
-  const outcome = await attemptSmsLogRow(env, settings, row, targetPhone, row.message);
-  const fresh = (await getSmsLog(env, logId)) ?? row;
-  return { ...outcome, log: fresh };
-}
 
-async function smsOutboxStats(env) {
-  const stats = { logsReady: false, queued: 0, failedLast24h: 0, sentToday: 0, deliveredToday: 0 };
-  stats.logsReady = await smsLogsEnabled(env);
-  if (!stats.logsReady) {
-    return stats;
-  }
-  try {
-    const dayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-    const istMidnight = `${isoDateInTimeZone()}T00:00:00+05:30`;
-    const [queued, failedLast24h, sentToday, deliveredToday] = await Promise.all([
-      countRows(env, "sms_logs", [["status", "eq.queued"]]),
-      countRows(env, "sms_logs", [["status", "eq.failed"], ["updated_at", `gte.${dayAgo}`]]),
-      countRows(env, "sms_logs", [["status", "eq.sent"], ["sent_at", `gte.${istMidnight}`]]),
-      countRows(env, "sms_logs", [["status", "eq.delivered"], ["sent_at", `gte.${istMidnight}`]]),
-    ]);
-    stats.queued = queued;
-    stats.failedLast24h = failedLast24h;
-    stats.sentToday = sentToday;
-    stats.deliveredToday = deliveredToday;
-  } catch (error) {
-    logWarn("sms_outbox_stats_failed", { message: error instanceof Error ? error.message : "Unknown error" });
-  }
-  return stats;
-}
-
-// Live messaging health: cloud reachability + credential check + gym phone
-// last-seen + outbox counts. Sends no SMS. Never throws — every section
-async function whatsappHealth(env, settings) {
-  const health = { enabled: settings.wa_enabled === "true", configured: waSendingConfigured(env, settings), reachable: false, sessionStatus: "", error: "" };
-  if (!health.enabled) {
-    health.error = "WhatsApp sending is disabled";
-    return health;
-  }
-  if (!health.configured) {
-    health.error = "WhatsApp is not configured";
-    return health;
-  }
-  let plan;
-  try {
-    plan = await resolveWaProvider(env, settings);
-  } catch (error) {
-    health.error = error instanceof Error ? error.message : "WhatsApp is not configured";
-    return health;
-  }
-  try {
-    const live = await fetch(`${plan.baseUrl}/api/health/live`, { signal: AbortSignal.timeout(OPENWA_HEALTH_TIMEOUT_MS) });
-    health.reachable = live.ok;
-    if (!live.ok) {
-      health.error = `OpenWA server health check returned ${live.status}`;
-      return health;
-    }
-  } catch {
-    health.error = "Could not reach the OpenWA server";
-    return health;
-  }
-  try {
-    const { data } = await openwaRequest(plan, `/sessions/${encodeURIComponent(plan.sessionId)}`, {
-      method: "GET",
-      timeoutMs: OPENWA_HEALTH_TIMEOUT_MS,
-    });
-    const status = typeof data?.status === "string" ? data.status : "";
-    health.sessionStatus = status;
-    if (status === "ready") {
-      return health;
-    }
-    health.error = status === "qr_ready"
-      ? "Session needs pairing: scan the QR code in the OpenWA dashboard"
-      : status
-        ? `WhatsApp session is ${status}`
-        : "WhatsApp session state is unknown";
-  } catch (error) {
-    health.error = error instanceof SmsProviderError ? error.message : "WhatsApp session check failed";
-  }
-  return health;
-}
-
-async function emailHealth(env, settings) {
-  const health = { enabled: settings.email_enabled !== "false", configured: emailSendingConfigured(env, settings), reachable: false, error: "" };
-  if (!health.enabled) {
-    health.error = "Email sending is disabled";
-    return health;
-  }
-  if (!health.configured) {
-    health.error = "Email is not configured";
-    return health;
-  }
-  let plan;
-  try {
-    plan = await resolveEmailProvider(env, settings);
-  } catch (error) {
-    health.error = error instanceof Error ? error.message : "Email is not configured";
-    return health;
-  }
-  // Ping only proves reachability; the secret is verified on the first real
-  // send, because it must never travel in a URL.
-  try {
-    const response = await fetch(`${plan.url}${plan.url.includes("?") ? "&" : "?"}ping=1`, {
-      method: "GET",
-      signal: AbortSignal.timeout(APPSCRIPT_HEALTH_TIMEOUT_MS),
-    });
-    const data = await safeJson(response);
-    health.reachable = response.ok && data?.ok === true;
-    if (!health.reachable) {
-      health.error = "Email server did not answer the ping";
-    }
-  } catch {
-    health.error = "Could not reach the email server";
-  }
-  return health;
-}
-
-// degrades to an error string so one failing check can't hide the others.
-async function smsHealth(env) {
-  const startedAt = Date.now();
-  const settings = await getSystemSettings(env, { required: true });
-  const health = {
-    configured: smsSendingConfigured(env, settings),
-    smsEnabled: settings.sms_enabled !== "false",
-    autoPaused: settings.sms_auto_reminder_paused === "true",
-    cloud: { reachable: false, latencyMs: null, error: "" },
-    auth: { ok: false, error: "" },
-    phone: { devices: 0, matched: false, name: "", deviceId: "", lastSeenAt: null, lastSeenAgeMs: null, freshness: "unknown", simCards: [], error: "" },
-    whatsapp: { enabled: false, configured: false, reachable: false, sessionStatus: "", error: "" },
-    email: { enabled: false, configured: false, reachable: false, error: "" },
-    outbox: { logsReady: false, queued: 0, failedLast24h: 0, sentToday: 0, deliveredToday: 0 },
-    lastRun: { at: null, sent: 0, failed: 0, queued: 0, error: "" },
-    checkedAt: new Date().toISOString(),
-    latencyMs: 0,
-  };
-
-  try {
-    const probeStart = Date.now();
-    const probe = await fetch(`${SMSGATE_BASE_URL}/health/live`, { signal: AbortSignal.timeout(SMS_HEALTH_TIMEOUT_MS) });
-    health.cloud.latencyMs = Date.now() - probeStart;
-    health.cloud.reachable = probe.ok;
-    if (!probe.ok) {
-      health.cloud.error = `SMSGate cloud health check returned ${probe.status}`;
-    }
-  } catch {
-    health.cloud.error = "Could not reach the SMSGate cloud";
-  }
-
-  if (health.configured && health.smsEnabled) {
-    try {
-      const plan = await resolveSmsProviders(env, settings);
-      const response = await fetch(`${SMSGATE_BASE_URL}/devices`, {
-        headers: { Authorization: smsgateAuthHeader(plan.smsgate) },
-        signal: AbortSignal.timeout(SMS_HEALTH_TIMEOUT_MS + 2000),
-      });
-      const data = await safeJson(response);
-      if (response.status === 401 || response.status === 403) {
-        health.auth.error = "SMSGate rejected the username or password";
-      } else if (!response.ok) {
-        health.auth.error = typeof data?.message === "string" && data.message ? data.message : `Devices check failed (${response.status})`;
-      } else {
-        health.auth.ok = true;
-        const devices = Array.isArray(data) ? data : [];
-        health.phone.devices = devices.length;
-        const wantId = (settings.smsgate_device_id || env.SMSGATE_DEVICE_ID || "").trim();
-        // A wrong saved device id must never silently fall back to devices[0]:
-        // every send pins the bad id while health would show green.
-        const match = wantId ? devices.find((device) => device?.id === wantId) || null : devices[0] || null;
-        if (wantId && !match) {
-          health.phone.error = `Saved device id "${wantId}" not found on this SMSGate account`;
-        }
-        if (match) {
-          health.phone.matched = true;
-          health.phone.name = typeof match.name === "string" ? match.name : "";
-          health.phone.deviceId = typeof match.id === "string" ? match.id : "";
-          const lastSeenMs = Date.parse(match.lastSeen ?? "");
-          if (Number.isFinite(lastSeenMs)) {
-            health.phone.lastSeenAt = new Date(lastSeenMs).toISOString();
-            health.phone.lastSeenAgeMs = Math.max(Date.now() - lastSeenMs, 0);
-            health.phone.freshness = health.phone.lastSeenAgeMs <= PHONE_ONLINE_FRESH_MS
-              ? "online"
-              : health.phone.lastSeenAgeMs <= PHONE_ONLINE_RECENT_MS
-                ? "recent"
-                : "stale";
-          }
-          const simCards = Array.isArray(match.simCards) ? match.simCards : [];
-          health.phone.simCards = simCards.map((sim) => ({
-            simNumber: sim?.simNumber ?? null,
-            carrierName: typeof sim?.carrierName === "string" ? sim.carrierName : "",
-            phoneNumber: sim?.phoneNumber ? maskPhone(sim.phoneNumber) : "",
-          }));
-        }
+      if (response.ok && payload?.success === true) return payload.messageId ?? "sent";
+      if (receipt && response.status === 404) {
+        const error = new ApiError(503, "WHATSAPP_PDF_GATEWAY_UNAVAILABLE", "The gym gateway needs its PDF receipt update.");
+        error.deliveryRetryable = true;
+        throw error;
       }
-    } catch {
-      health.auth.error = "Devices check timed out";
+      const disconnected = payload?.code === "WHATSAPP_GATEWAY_NOT_CONNECTED";
+      const gatewayPending = payload?.code === "WHATSAPP_DELIVERY_PENDING";
+      if (disconnected || gatewayPending || (deliveryId && payload?.retryable === true)) {
+        const error = new ApiError(503, payload.code, "WhatsApp gateway is reconnecting. GymOS will retry this reminder.");
+        error.deliveryRetryable = Boolean(deliveryId);
+        error.deliveryUnknown = !deliveryId;
+        throw error;
+      }
+      if (payload?.code === "WHATSAPP_DELIVERY_RESULT_UNKNOWN") {
+        const error = new ApiError(503, "WHATSAPP_DELIVERY_RESULT_UNKNOWN", "The gateway cannot confirm whether WhatsApp accepted this message");
+        error.deliveryUnknown = true;
+        throw error;
+      }
+      const error = new ApiError(response.status >= 500 ? 503 : 502, "WHATSAPP_SEND_REJECTED", "WhatsApp provider rejected the reminder");
+      error.deliveryUnknown = response.status >= 500;
+      throw error;
     }
-  } else if (!health.configured) {
-    health.auth.error = "Credentials not configured";
-  } else {
-    health.auth.error = "SMS sending is disabled";
   }
 
+  // Fallback to UltraMsg
+  const waInstanceId = settings.whatsapp_instance_id || env.WHATSAPP_INSTANCE_ID;
+  const waToken = settings.whatsapp_token || env.WHATSAPP_TOKEN;
+  if (!waInstanceId || !waToken) {
+    const error = new ApiError(503, "WHATSAPP_NOT_CONFIGURED", "WhatsApp instance ID or token is not configured");
+    error.deliveryRetryable = Boolean(deliveryId);
+    throw error;
+  }
+
+  const params = new URLSearchParams({
+    token: waToken,
+    to: formattedPhone,
+    body: message,
+    priority: "10"
+  });
+
+  let response;
   try {
-    const stats = await smsOutboxStats(env);
-    health.outbox = { logsReady: stats.logsReady, queued: stats.queued, failedLast24h: stats.failedLast24h, sentToday: stats.sentToday, deliveredToday: stats.deliveredToday };
+    response = await fetch(`https://api.ultramsg.com/${encodeURIComponent(waInstanceId)}/messages/chat`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded"
+      },
+      body: params.toString(),
+      signal: AbortSignal.timeout(20_000),
+    });
   } catch {
-    // Outbox stats are informational; the live checks above already ran.
+    const error = new ApiError(503, "WHATSAPP_DELIVERY_UNKNOWN", "WhatsApp provider response was not received");
+    error.deliveryUnknown = true;
+    throw error;
   }
 
-  try {
-    health.whatsapp = await whatsappHealth(env, settings);
-  } catch (error) {
-    health.whatsapp.error = error instanceof Error ? error.message : "WhatsApp check failed";
-  }
-  try {
-    health.email = await emailHealth(env, settings);
-  } catch (error) {
-    health.email.error = error instanceof Error ? error.message : "Email check failed";
+  const payload = await safeJson(response);
+  if (!response.ok || (payload?.sent !== "true" && payload?.sent !== true)) {
+    const error = new ApiError(response.status >= 500 ? 503 : 502, "WHATSAPP_SEND_REJECTED", "WhatsApp provider rejected the reminder");
+    error.deliveryUnknown = response.status >= 500;
+    throw error;
   }
 
-  health.lastRun = {
-    at: settings.sms_last_run_at ?? null,
-    sent: Number(settings.sms_last_run_sent ?? 0),
-    failed: Number(settings.sms_last_run_failed ?? 0),
-    queued: Number(settings.sms_last_run_queued ?? 0),
-    skipped: Number(settings.sms_last_run_skipped ?? 0),
-    error: settings.sms_last_run_error ?? "",
-  };
-  health.latencyMs = Date.now() - startedAt;
-  return health;
+  return payload.id ?? "sent";
 }
 
-export function buildSMSGatePayload(account, targetPhone, message, providerMessageId) {
-  const payload = {
-    textMessage: { text: message },
-    phoneNumbers: [`${SMS_DEFAULT_COUNTRY_CODE}${targetPhone}`],
-    ttl: SMS_TTL_SECONDS,
-    priority: SMS_PRIORITY,
-    withDeliveryReport: true,
-  };
-  // Client-supplied id (max 36 chars): retries and the outbox sweep reuse it,
-  // so SMSGate can never mistake a retry for a second message.
-  if (providerMessageId) {
-    payload.id = providerMessageId;
-  }
-  if (account.deviceId) {
-    payload.deviceId = account.deviceId;
-  }
-  const simNumber = Number(account.simNumber);
-  if (Number.isInteger(simNumber) && simNumber > 0) {
-    payload.simNumber = simNumber;
-  }
-  return payload;
-}
-
-export function formatDisplayDateIST(isoDate) {
-  const parsed = new Date(`${isoDate}T00:00:00Z`);
-  if (Number.isNaN(parsed.getTime())) {
-    return isoDate;
-  }
-  return new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", day: "2-digit", month: "short", year: "numeric" }).format(parsed);
-}
-
-export function daysUntilIST(isoDate, fromDate = new Date()) {
-  const start = Date.parse(`${isoDateInTimeZone(fromDate)}T00:00:00Z`);
-  const end = Date.parse(`${isoDate}T00:00:00Z`);
-  if (Number.isNaN(start) || Number.isNaN(end)) {
-    return 0;
-  }
-  return Math.round((end - start) / ONE_DAY_MS);
-}
-
-export function createReminderText(member, fromDate = new Date()) {
-  const days = daysUntilIST(member.membershipDue, fromDate);
-  const when = days <= 1 ? "tomorrow" : `in ${days} days`;
-  return `Hi ${member.name}, your Fitness World membership expires ${when} (${formatDisplayDateIST(member.membershipDue)}). Please renew to continue. - Fitness World`;
-}
-
-// Balance still owed by the member (partial or fully unpaid), else 0. Uses the
-// stored balance, the same number the desk sees in the follow-up queue.
-export function memberBalanceOwed(member) {
-  if (!member || (member.paymentStatus !== "Pending" && member.paymentStatus !== "Partially Paid")) {
-    return 0;
-  }
-  const balance = Number(member.balanceAmount);
-  return Number.isFinite(balance) && balance > 0 ? balance : 0;
-}
-
-// Renewal + balance combined into ONE sms so a half-paid member is reminded of
-// the remaining money at the same touchpoints (no extra sms cost, no spam).
-// occasion: "3day" | "dueday" | "overdue2day". Amounts use Rs. (the rupee sign
-// is not GSM-7 and would shrink every message to 70-char segments).
-export function createBalanceReminderText(member, occasion, fromDate = new Date()) {
-  const owed = memberBalanceOwed(member);
-  const when = formatDisplayDateIST(member.membershipDue);
-  if (occasion === "overdue2day") {
-    return `Hi ${member.name}, your Fitness World plan ended on ${when} and Rs.${owed} is still pending. Please clear it at the desk. - Fitness World`;
-  }
-  if (occasion === "dueday") {
-    return `Hi ${member.name}, your Fitness World membership expires today (${when}). Rs.${owed} is still pending - please clear it to continue. - Fitness World`;
-  }
-  const days = daysUntilIST(member.membershipDue, fromDate);
-  const soon = days <= 1 ? "tomorrow" : `in ${days} days`;
-  return `Hi ${member.name}, your Fitness World membership expires ${soon} (${when}). Rs.${owed} is still pending - please clear it at the desk. - Fitness World`;
-}
-
-export function receiptSmsText(member, receipt) {
-  const hasSplit = receipt.arrearsApplied != null || receipt.cycleApplied != null || receipt.advanceApplied != null;
-  const split = hasSplit
-    ? ` (${receiptSplitText({
-        arrearsApplied: receipt.arrearsApplied ?? 0,
-        cycleApplied: receipt.cycleApplied ?? 0,
-        advanceApplied: receipt.advanceApplied ?? 0,
-        total: receipt.amount,
-      })})`
+function createReminderText(member, today = isoDateInTimeZone()) {
+  const balanceNotice = member.balanceAmount > 0
+    ? ` There is also an outstanding balance of ₹${Number(member.balanceAmount).toLocaleString("en-IN", { maximumFractionDigits: 0 })}.`
     : "";
-  return `Fitness World: received Rs.${receipt.amount} from ${member.name} (Receipt ${receipt.receiptNo})${split}. Balance: Rs.${member.balanceAmount ?? 0}. Thank you!`;
-}
-
-export function receiptEmailText(member, receipt) {
-  const lines = [
-    "FITNESS WORLD - PAYMENT RECEIPT",
-    `Receipt: ${receipt.receiptNo}`,
-    `Date: ${receipt.paidOn}`,
-    `Member: ${member.name} (${member.regNo})`,
-    `Method: ${receipt.method}`,
-    "",
-  ];
-  if (receipt.arrearsApplied != null || receipt.cycleApplied != null || receipt.advanceApplied != null) {
-    lines.push(`Old pending: Rs.${receipt.arrearsApplied ?? 0}`);
-    lines.push(`This plan: Rs.${receipt.cycleApplied ?? 0}`);
-    if ((receipt.advanceApplied ?? 0) > 0) lines.push(`Extra paid: Rs.${receipt.advanceApplied}`);
-  }
-  lines.push(`Paid now: Rs.${receipt.amount}`);
-  lines.push(`Still to get: Rs.${member.balanceAmount ?? 0}`);
-  if (receipt.note) lines.push("", `Note: ${receipt.note}`);
-  lines.push("", "Thank you for training with us!");
-  return lines.join("\n");
-}
-
-function escapeReceiptHtml(value) {
-  return String(value ?? "").replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
-}
-
-export function receiptEmailHtml(member, receipt) {
-  const hasSplit = receipt.arrearsApplied != null || receipt.cycleApplied != null || receipt.advanceApplied != null;
-  const rows = [
-    ["Receipt", receipt.receiptNo],
-    ["Date", receipt.paidOn],
-    ["Member", `${member.name} (${member.regNo})`],
-    ["Method", receipt.method],
-  ];
-  if (hasSplit) {
-    rows.push(["Old pending", `Rs.${receipt.arrearsApplied ?? 0}`]);
-    rows.push(["This plan", `Rs.${receipt.cycleApplied ?? 0}`]);
-    if ((receipt.advanceApplied ?? 0) > 0) rows.push(["Extra paid", `Rs.${receipt.advanceApplied}`]);
-  }
-  rows.push(["Paid now", `Rs.${receipt.amount}`]);
-  rows.push(["Still to get", `Rs.${member.balanceAmount ?? 0}`]);
-  const cells = rows.map(([label, value]) =>
-    `<tr><td style="padding:6px 0;color:#4b5563;">${escapeReceiptHtml(label)}</td><td style="padding:6px 0;text-align:right;font-weight:700;color:#111827;">${escapeReceiptHtml(value)}</td></tr>`
-  ).join("");
-  // Mirrors the app's printed bill (MemberProfile handlePrintReceipt): same
-  // header, same lines, same totals — wider page for email instead of 80mm.
-  return `<!doctype html><html><body style="font-family:system-ui,sans-serif;max-width:480px;margin:0 auto;padding:24px;color:#111827;">
-<h1 style="margin:0;font-size:22px;font-weight:800;letter-spacing:0.05em;color:#db2777;text-align:center;">FITNESS WORLD</h1>
-<p style="margin:2px 0;font-size:10px;font-weight:600;text-transform:uppercase;letter-spacing:0.08em;color:#6b7280;text-align:center;">Unisex Gym &amp; Fitness Center</p>
-<p style="margin:0 0 12px;font-size:10px;color:#9ca3af;text-align:center;">M.G.R Nagar, Chennai</p>
-<hr style="border:none;border-top:1px dashed #e5e7eb;margin:12px 0;" />
-<p style="margin:6px 0;font-weight:800;font-size:13px;color:#374151;text-align:center;letter-spacing:0.05em;">PAYMENT RECEIPT</p>
-<table style="width:100%;border-collapse:collapse;font-size:14px;">${cells}</table>
-${receipt.note ? `<p style="margin:16px 0 0;font-size:12px;color:#4b5563;">Note: ${escapeReceiptHtml(receipt.note)}</p>` : ""}
-<hr style="border:none;border-top:1px dashed #e5e7eb;margin:12px 0;" />
-<p style="margin:0;text-align:center;font-size:11px;font-weight:600;color:#6b7280;">Thank you for training with us!</p>
-<p style="margin:2px 0 0;text-align:center;font-size:10px;color:#9ca3af;">Please keep this receipt for your reference.</p>
-</body></html>`;
-}
-
-// Receipt delivery: SMS always attempted; email too when the member has an
-// address. Independent outbox rows per channel, so each retries alone and
-// the UI can show per-channel state. Never throws — money is already saved.
-async function sendReceiptNotifications(env, member, receipt) {
-  const outcome = { sms: "failed", email: "skipped" };
-  if (member.status === "Deleted") {
-    outcome.sms = "skipped";
-    return outcome;
-  }
-  try {
-    const sms = await dispatchSms(env, {
-      phone: member.phone,
-      message: receiptSmsText(member, receipt),
-      kind: "receipt",
-      memberId: member.id,
-      clientRequestId: `auto:receipt-sms:${receipt.id}`,
-    });
-    outcome.sms = sms.status;
-  } catch (error) {
-    logError("receipt_sms_failed", error, { memberId: member?.id, receiptNo: receipt?.receiptNo });
-    outcome.sms = "failed";
-  }
-  if (member.email) {
-    try {
-      const email = await dispatchSms(env, {
-        phone: member.email,
-        message: receiptEmailText(member, receipt),
-        kind: "receipt",
-        memberId: member.id,
-        clientRequestId: `auto:receipt-email:${receipt.id}`,
-        provider: "appscript",
-        emailHtml: receiptEmailHtml(member, receipt),
-        emailPdfName: `Receipt_${receipt.receiptNo}.pdf`,
-      });
-      outcome.email = email.status;
-    } catch (error) {
-      logError("receipt_email_failed", error, { memberId: member?.id, receiptNo: receipt?.receiptNo });
-      outcome.email = "failed";
-    }
-  }
-  logInfo("receipt_notify", { memberId: member.id, receiptNo: receipt.receiptNo, ...outcome });
-  return outcome;
-}
-
-async function sendReceiptSms(env, member, receipt) {
-  return (await sendReceiptNotifications(env, member, receipt)).sms;
-}
-
-// Latest per-channel receipt delivery for a member's bills, matched by
-// receipt number inside the logged message. One query, matched in JS.
-async function receiptDeliveryByMember(env, memberId) {
-  if (!(await smsLogsEnabled(env))) {
-    return new Map();
-  }
-  const params = new URLSearchParams({
-    select: "message,provider,status,created_at",
-    member_id: `eq.${memberId}`,
-    kind: "eq.receipt",
-    order: "created_at.desc",
-    limit: "200",
-  });
-  let rows = [];
-  try {
-    rows = await supabaseJson(env, `/sms_logs?${params.toString()}`);
-  } catch {
-    return new Map();
-  }
-  const byReceipt = new Map();
-  for (const row of rows) {
-    const text = String(row.message || "");
-    const match = text.match(/Receipt[:\s]+([A-Za-z0-9/_-]+)/);
-    if (!match) continue;
-    const key = match[1];
-    if (!byReceipt.has(key)) byReceipt.set(key, {});
-    const slot = byReceipt.get(key);
-    const channel = row.provider === "appscript" ? "email" : "sms";
-    // Rows arrive newest-first: first hit per channel wins.
-    if (!slot[channel]) slot[channel] = row.status;
-  }
-  return byReceipt;
-}
-
-async function getReceiptForMember(env, user, memberId, receiptId) {
-  const member = await getMember(env, user, memberId);
-  assertNotDeleted(member);
-  const params = new URLSearchParams({
-    select: "*",
-    id: `eq.${receiptId}`,
-    member_id: `eq.${memberId}`,
-    owner_user_id: ownerFilter(user),
-    limit: "1",
-  });
-  const rows = await supabaseJson(env, `/payment_receipts?${params.toString()}`);
-  if (!rows?.[0]) {
-    throw new ApiError(404, "RECEIPT_NOT_FOUND", "Receipt not found for this member");
-  }
-  return { member, receipt: mapPaymentReceipt(rows[0]) };
-}
-
-async function resendReceipt(env, user, memberId, receiptId, channel) {
-  const { member, receipt } = await getReceiptForMember(env, user, memberId, receiptId);
-  const want = channel === "email" ? ["email"] : channel === "sms" ? ["sms"] : ["sms", "email"];
-  const outcome = {};
-  // Fresh key per resend so a failed send really retries; but a double-tap
-  // right after a WORKING send must not double-message. Only collapse when
-  // the recent attempt is still alive (sent/queued/delivered), never on failed.
-  const stamp = Date.now();
-  let recentRows = [];
-  if (await smsLogsEnabled(env)) {
-    try {
-      const params = new URLSearchParams({
-        select: "status,provider,client_request_id,created_at",
-        member_id: `eq.${memberId}`,
-        kind: "eq.receipt",
-        order: "created_at.desc",
-        limit: "20",
-      });
-      recentRows = await supabaseJson(env, `/sms_logs?${params.toString()}`);
-    } catch {
-      recentRows = [];
-    }
-  }
-  for (const entry of want) {
-    if (entry === "email" && !member.email) {
-      outcome.email = "skipped";
-      continue;
-    }
-    const live = (recentRows || []).find((row) =>
-      String(row.client_request_id || "").startsWith(`resend:${receipt.id}:${entry}:`) &&
-      Date.now() - Date.parse(row.created_at) < 60000 &&
-      row.status !== "failed",
-    );
-    if (live) {
-      outcome[entry] = live.status;
-      continue;
-    }
-    try {
-      const sent = await dispatchSms(env, {
-        phone: entry === "email" ? member.email : member.phone,
-        message: entry === "email" ? receiptEmailText(member, receipt) : receiptSmsText(member, receipt),
-        kind: "receipt",
-        memberId: member.id,
-        clientRequestId: `resend:${receipt.id}:${entry}:${stamp}`,
-        provider: entry === "email" ? "appscript" : "smsgate",
-        ...(entry === "email"
-          ? { emailHtml: receiptEmailHtml(member, receipt), emailPdfName: `Receipt_${receipt.receiptNo}.pdf` }
-          : {}),
-      });
-      outcome[entry] = sent.status;
-    } catch (error) {
-      logError("receipt_resend_failed", error, { memberId, receiptId, channel: entry });
-      outcome[entry] = "failed";
-    }
-  }
-  return { receiptId: receipt.id, receiptNo: receipt.receiptNo, ...outcome };
-}
-
-export function statementText(member, channel) {
-  const lines = [
-    `Hi ${member.name}, your Fitness World dues:`,
-    `Plan ${member.planType} ends ${member.membershipDue}.`,
-    `Old pending Rs.${member.arrearsAmount ?? 0}, this plan fee Rs.${member.feesAmount}, still to get Rs.${member.balanceAmount ?? 0}.`,
-  ];
-  if (channel === "email") {
-    lines.push(
-      "",
-      `Got so far: Rs.${member.partialPaidAmount ?? 0}.`,
-      `Extra paid: Rs.${member.advanceAmount ?? 0}.`,
-      "",
-      "Pay at the gym counter or reply to this email. Thank you!",
-    );
-  } else {
-    lines.push("Please pay at the counter. Thank you!");
-  }
-  return lines.join(channel === "email" ? "\n" : " ");
-}
-
-async function sendStatement(env, user, memberId, channel, dryRun) {
-  const member = await getMember(env, user, memberId);
-  assertNotDeleted(member);
-  const text = (target) => statementText(member, target);
-  if (dryRun) {
-    return { dryRun: true, sms: text("sms"), email: member.email ? text("email") : null };
-  }
-  // Double-tap guard: same member+channel within 60s returns the last state.
-  if (await smsLogsEnabled(env)) {
-    try {
-      const params = new URLSearchParams({
-        select: "status,provider,created_at",
-        member_id: `eq.${memberId}`,
-        kind: "eq.statement",
-        order: "created_at.desc",
-        limit: "5",
-      });
-      const recent = await supabaseJson(env, `/sms_logs?${params.toString()}`);
-      // Collapse only a LIVE send (never a failed one, or retries die) and
-      // only the requested channel (an SMS send must not suppress email).
-      const wantedProvider = channel === "email" ? "appscript" : channel === "sms" ? "smsgate" : null;
-      const fresh = (recent || []).find((row) =>
-        Date.now() - Date.parse(row.created_at) < 60000 &&
-        row.status !== "failed" &&
-        (!wantedProvider || row.provider === wantedProvider || (channel === "auto" && row.provider === "openwa")),
-      );
-      if (fresh) {
-        return { duplicate: true, status: fresh.status, channel: fresh.provider === "appscript" ? "email" : fresh.provider === "openwa" ? "whatsapp" : "sms" };
-      }
-    } catch {
-      // Log lookup failing must not block the send.
-    }
-  }
-  if (channel === "auto") {
-    const outcome = await dispatchSmart(env, {
-      phone: member.phone,
-      email: member.email ?? null,
-      message: text("sms"),
-      kind: "statement",
-      memberId: member.id,
-      clientRequestId: `statement:${memberId}:${Date.now()}`,
-    });
-    return { status: outcome.status, channel: outcome.channel ?? null, error: outcome.error };
-  }
-  const entry = channel === "email" ? "email" : "sms";
-  const target = entry === "email" ? member.email : member.phone;
-  if (!target) {
-    throw new ApiError(400, entry === "email" ? "MEMBER_EMAIL_MISSING" : "MEMBER_PHONE_MISSING",
-      entry === "email" ? "This member has no email address saved" : "This member has no phone number saved");
-  }
-  try {
-    const sent = await dispatchSms(env, {
-      phone: target,
-      message: text(entry),
-      kind: "statement",
-      memberId: member.id,
-      clientRequestId: `statement:${memberId}:${entry}:${Date.now()}`,
-      provider: entry === "email" ? "appscript" : "smsgate",
-    });
-    return { status: sent.status, channel: entry };
-  } catch (error) {
-    logError("statement_failed", error, { memberId, channel: entry });
-    throw error instanceof ApiError ? error : new ApiError(502, "STATEMENT_FAILED", "Statement could not be sent");
-  }
+  const daysUntilDue = Math.round((Date.parse(`${member.membershipDue}T00:00:00Z`) - Date.parse(`${today}T00:00:00Z`)) / ONE_DAY_MS);
+  const timing = daysUntilDue < 0
+    ? `your Fitness World membership ended on ${member.membershipDue}`
+    : daysUntilDue === 0
+      ? `your Fitness World membership ends today (${member.membershipDue})`
+      : daysUntilDue === 1
+        ? `your Fitness World membership ends tomorrow (${member.membershipDue})`
+        : `your Fitness World membership ends in ${daysUntilDue} days on ${member.membershipDue}`;
+  return `Hi ${member.name}, ${timing}.${balanceNotice} Please contact your trainer about the next plan. - Fitness World`;
 }
 
 async function countRows(env, table, filters = []) {
@@ -4727,10 +3556,28 @@ async function supabaseJson(env, path, init = {}) {
   if (response.status === 204) return null;
   const text = await response.text();
   if (!text) return null;
-  try {
-    return JSON.parse(text);
-  } catch {
-    throw new ApiError(502, "SUPABASE_BAD_RESPONSE", "Supabase returned an invalid response");
+  return JSON.parse(text);
+}
+
+async function supabaseJsonAll(env, path, init = {}) {
+  const queryIndex = path.indexOf("?");
+  const pathname = queryIndex >= 0 ? path.slice(0, queryIndex) : path;
+  const baseParams = new URLSearchParams(queryIndex >= 0 ? path.slice(queryIndex + 1) : "");
+  baseParams.delete("offset");
+  baseParams.delete("limit");
+
+  const pageSize = 500;
+  const rows = [];
+  for (let offset = 0; ; offset += pageSize) {
+    const pageParams = new URLSearchParams(baseParams);
+    pageParams.set("offset", String(offset));
+    pageParams.set("limit", String(pageSize));
+    const page = await supabaseJson(env, `${pathname}?${pageParams.toString()}`, init);
+    if (!Array.isArray(page)) {
+      throw new ApiError(502, "INVALID_SUPABASE_LIST", "Database returned an unexpected list response");
+    }
+    rows.push(...page);
+    if (page.length < pageSize) return rows;
   }
 }
 
@@ -4754,28 +3601,23 @@ async function supabaseAuthAdminJson(env, path, init = {}) {
   return payload;
 }
 
-async function supabaseRaw(env, path, init = {}, retries = 2) {
+export async function supabaseRaw(env, path, init = {}, retries = /^(GET|HEAD)$/i.test(init.method ?? "GET") ? 2 : 0) {
   const serviceKey = supabaseServiceKey(env);
   const headers = new Headers(init.headers);
   headers.set("apikey", serviceKey);
   headers.set("Authorization", `Bearer ${serviceKey}`);
   if (init.body) headers.set("Content-Type", "application/json");
 
-  // POST creates are not idempotent: a retried insert can write a duplicate row
-  // (member, receipt, renewal history) or fail confusingly after succeeding.
-  const method = String(init.method ?? "GET").toUpperCase();
-  const maxAttempts = method === "POST" ? 0 : retries;
-
   let lastError;
-  for (let attempt = 0; attempt <= maxAttempts; attempt++) {
+  for (let attempt = 0; attempt <= retries; attempt++) {
     try {
       const response = await fetch(`${supabaseUrl(env)}/rest/v1${path}`, {
         ...init,
         headers,
       });
 
-      // Retry on 5xx server errors (Supabase waking up) but not on 4xx client errors
-      if (!response.ok && response.status >= 500 && attempt < maxAttempts) {
+      // A write may already be committed when the connection fails.
+      if (!response.ok && response.status >= 500 && attempt < retries) {
         const delay = (attempt + 1) * 1000; // 1s, 2s
         await new Promise((resolve) => setTimeout(resolve, delay));
         continue;
@@ -4791,7 +3633,7 @@ async function supabaseRaw(env, path, init = {}, retries = 2) {
       // Network errors (connection refused, timeout) — retry if attempts remain
       if (err instanceof ApiError) throw err; // Don't retry known API errors
       lastError = err;
-      if (attempt < maxAttempts) {
+      if (attempt < retries) {
         const delay = (attempt + 1) * 1000;
         await new Promise((resolve) => setTimeout(resolve, delay));
       }
@@ -4834,16 +3676,32 @@ function supabasePublishableKey(env) {
   return key;
 }
 
-function validateMemberInput(body) {
+function validateMemberProfile(body, optionalConsent = false) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new ApiError(400, "INVALID_MEMBER_INPUT", "Member details must be an object");
+  }
+  for (const [camelCaseKey, snakeCaseKey, label] of [
+    ["smsReceiptOptIn", "sms_receipt_opt_in", "SMS"],
+    ["emailReceiptOptIn", "email_receipt_opt_in", "Email"],
+  ]) {
+    const requested = memberBooleanInput(body, camelCaseKey, snakeCaseKey);
+    if (requested !== undefined && typeof requested !== "boolean") {
+      throw new ApiError(400, "INVALID_INPUT", `${label} receipt consent must be true or false`);
+    }
+    if (requested === true) {
+      throw new ApiError(400, "RECEIPT_CHANNEL_UNAVAILABLE", "Payment receipts are sent by WhatsApp PDF only");
+    }
+  }
+  function memberConsent(key, legacyKey, label) {
+    const value = memberBooleanInput(body, key, legacyKey);
+    return value === undefined && optionalConsent ? undefined : optionalBoolean(value, label);
+  }
   const input = {
     name: requiredString(body.name, "name"),
     phone: requiredString(body.phone, "phone"),
-    email: body.email !== undefined && body.email !== null && String(body.email).trim() !== ""
-      ? normalizeEmailAddress(body.email)
-      : undefined,
+    email: optionalText(body.email)?.toLowerCase(),
     age: requiredNumber(body.age, "age", 12, 90),
     gender: assertEnum(body.gender, GENDERS, "gender"),
-    joinDate: requiredDate(body.joinDate ?? body.join_date, "join date"),
     weightKg: requiredNumber(body.weightKg ?? body.weight_kg, "weight", 20, 250),
     heightCm: requiredNumber(body.heightCm ?? body.height_cm, "height", 90, 240),
     goal: assertEnum(body.goal, GOALS, "goal"),
@@ -4853,54 +3711,46 @@ function validateMemberInput(body) {
     warmupExercises: optionalText(body.warmupExercises ?? body.warmup_exercises),
     flexibilityTraining: optionalText(body.flexibilityTraining ?? body.flexibility_training),
     cardioTraining: optionalText(body.cardioTraining ?? body.cardio_training),
-    planType: assertEnum(body.planType ?? body.plan_type, PLAN_TYPES, "plan type"),
-    membershipStart: requiredDate(body.membershipStart ?? body.membership_start, "membership start"),
-    membershipDue: requiredDate(body.membershipDue ?? body.membership_due, "membership due"),
-    feesAmount: requiredInteger(body.feesAmount ?? body.fees_amount, "fees amount", 0),
-    paymentStatus: assertEnum(body.paymentStatus ?? body.payment_status, PAYMENT_STATUSES, "payment status"),
-    method: body.method !== undefined ? assertEnum(body.method, PAYMENT_METHODS, "payment method") : undefined,
     avatar: typeof body.avatar === "string" ? body.avatar : undefined,
     trainingType: assertEnum(body.trainingType ?? body.training_type ?? "General", TRAINING_TYPES, "training type"),
     address: typeof body.address === "string" ? body.address.trim() : "",
-    partialPaidAmount: body.partialPaidAmount !== undefined || body.partial_paid_amount !== undefined
-      ? requiredInteger(body.partialPaidAmount ?? body.partial_paid_amount, "partial paid amount", 0)
-      : 0,
-    balanceAmount: body.balanceAmount !== undefined || body.balance_amount !== undefined
-      ? requiredInteger(body.balanceAmount ?? body.balance_amount, "balance amount", 0)
-      : 0,
-    clientRequestId: optionalClientRequestId(body.clientRequestId ?? body.client_request_id),
+    smsReminderOptIn: memberConsent("smsReminderOptIn", "sms_reminder_opt_in", "SMS reminder consent"),
+    whatsappReminderOptIn: memberConsent("whatsappReminderOptIn", "whatsapp_reminder_opt_in", "WhatsApp reminder consent"),
+    whatsappReceiptOptIn: memberConsent("whatsappReceiptOptIn", "whatsapp_receipt_opt_in", "WhatsApp receipt consent"),
+    smsReceiptOptIn: false,
+    emailReceiptOptIn: false,
   };
 
   if (!/^\d{10}$/.test(input.phone)) {
     throw new ApiError(400, "INVALID_PHONE", "Phone number must be 10 digits");
   }
-
-  // Giant values break SMS templates and bloat rows: cap everything textual.
-  assertMaxLength(input.name, 120, "name");
-  assertMaxLength(input.address, 500, "address");
-  for (const key of ["goalOther", "healthProblem", "specialInstruction", "warmupExercises", "flexibilityTraining", "cardioTraining"]) {
-    assertMaxLength(input[key], 2000, key);
+  if (input.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(input.email)) {
+    throw new ApiError(400, "INVALID_MEMBER_EMAIL", "Enter a valid member email address.");
   }
-  assertMaxLength(input.avatar, 204800, "avatar");
-
-  // Balance may exceed the cycle fee when old pending exists (it always
-  // includes arrears); only the cycle-paid figure is capped here.
-  if (input.partialPaidAmount > input.feesAmount) {
-    throw new ApiError(400, "INVALID_AMOUNTS", "Paid amount cannot exceed the fees amount");
+  if (input.goal === "Other" && !input.goalOther?.trim()) {
+    throw new ApiError(400, "GOAL_DESCRIPTION_REQUIRED", "Describe the member’s goal");
   }
 
-  // Never trust client money splits: derive them from status so Paid with a
-  // full balance (or any other inconsistent ledger) cannot be stored.
-  if (input.paymentStatus === "Paid") {
-    input.partialPaidAmount = input.feesAmount;
-    input.balanceAmount = 0;
-  } else if (input.paymentStatus === "Pending") {
-    input.partialPaidAmount = 0;
-    input.balanceAmount = input.feesAmount;
-  } else {
-    input.partialPaidAmount = Math.min(Math.max(input.partialPaidAmount, 0), input.feesAmount);
-    input.balanceAmount = Math.max(input.feesAmount - input.partialPaidAmount, 0);
-  }
+  return input;
+}
+
+export function validateMemberInput(body) {
+  const input = {
+    ...validateMemberProfile(body),
+    joinDate: requiredDate(body.joinDate ?? body.join_date, "join date"),
+    planType: assertEnum(body.planType ?? body.plan_type, PLAN_TYPES, "plan type"),
+    membershipStart: requiredDate(body.membershipStart ?? body.membership_start, "membership start"),
+    membershipDue: requiredDate(body.membershipDue ?? body.membership_due, "membership due"),
+    feesAmount: requiredNumber(body.feesAmount ?? body.fees_amount, "fees amount", 0),
+    paymentStatus: assertEnum(body.paymentStatus ?? body.payment_status, PAYMENT_STATUSES, "payment status"),
+    initialPaymentMethod: assertEnum(body.initialPaymentMethod ?? body.initial_payment_method ?? "Cash", PAYMENT_METHODS, "initial payment method"),
+    partialPaidAmount: body.partialPaidAmount !== undefined || body.partial_paid_amount !== undefined
+      ? requiredNumber(body.partialPaidAmount ?? body.partial_paid_amount, "partial paid amount", 0)
+      : 0,
+    balanceAmount: body.balanceAmount !== undefined || body.balance_amount !== undefined
+      ? requiredNumber(body.balanceAmount ?? body.balance_amount, "balance amount", 0)
+      : 0,
+  };
 
   if (input.planType === "Custom") {
     assertDueDateOrder(input.membershipStart, input.membershipDue);
@@ -4912,60 +3762,58 @@ function validateMemberInput(body) {
     if (input.partialPaidAmount < 1) {
       throw new ApiError(400, "INVALID_PARTIAL_AMOUNT", "Partial amount must be at least 1");
     }
-    if (input.partialPaidAmount > input.feesAmount) {
-      throw new ApiError(400, "INVALID_PARTIAL_AMOUNT", "Partial amount cannot exceed fees amount");
+    if (input.partialPaidAmount >= input.feesAmount) {
+      throw new ApiError(400, "INVALID_PARTIAL_AMOUNT", "Partial amount must be less than fees; use Paid if fully settled");
     }
   }
-
-  return input;
+  return normalizeMemberPayment(input);
 }
 
-export function validateRenewInput(body) {
+export function validateMemberUpdateInput(body) {
+  return validateMemberProfile(body, true);
+}
+
+function validateMemberBatchInput(body) {
+  if (!Array.isArray(body) || body.length !== 2) {
+    throw new ApiError(400, "INVALID_MEMBER_BATCH", "Add both people in a couple together");
+  }
+  const inputs = body.map(validateMemberInput);
+  if (inputs.some((input) => input.trainingType !== "Couple")) {
+    throw new ApiError(400, "INVALID_MEMBER_BATCH", "Bulk member creation is for couple memberships");
+  }
+  return inputs;
+}
+
+function validateGymClosureInput(body) {
+  const closureDate = requiredDate(body.closureDate ?? body.closure_date, "closure date");
+  const name = requiredString(body.name, "closure name");
+  if (name.length > 80) {
+    throw new ApiError(400, "INVALID_GYM_CLOSURE", "Closure name must be 80 characters or fewer.");
+  }
+  return { closureDate, name };
+}
+
+function validateRenewInput(body) {
   const input = {
     membershipStart: requiredDate(body.membershipStart ?? body.membership_start, "membership start"),
     membershipDue: requiredDate(body.membershipDue ?? body.membership_due, "membership due"),
-    feesAmount: requiredInteger(body.feesAmount ?? body.fees_amount, "fees amount", 0),
+    feesAmount: requiredNumber(body.feesAmount ?? body.fees_amount, "fees amount", 0),
     planType: body.planType ?? body.plan_type ? assertEnum(body.planType ?? body.plan_type, PLAN_TYPES, "plan type") : undefined,
-    paymentStatus: body.paymentStatus ?? body.payment_status ? assertEnum(body.paymentStatus ?? body.payment_status, PAYMENT_STATUSES, "payment status") : "Pending",
-    // New clients send collectedAmount (total cash incl. possible advance);
-    // old clients send partialPaidAmount. Old carryForward flags are ignored:
-    // arrears always stay visible now, never merged, never dropped.
-    collectedAmount: requiredInteger(
-      body.collectedAmount ?? body.collected_amount ?? body.partialPaidAmount ?? body.partial_paid_amount ?? 0,
-      "collected amount",
-      0,
-    ),
-    method: body.method !== undefined ? assertEnum(body.method, PAYMENT_METHODS, "payment method") : "Cash",
-    clientRequestId: optionalClientRequestId(body.clientRequestId ?? body.client_request_id),
+    paymentStatus: assertEnum(body.paymentStatus ?? body.payment_status ?? "Pending", PAYMENT_STATUSES, "payment status"),
+    paymentMethod: assertEnum(body.paymentMethod ?? body.payment_method ?? "Cash", PAYMENT_METHODS, "payment method"),
+    partialPaidAmount: body.partialPaidAmount !== undefined || body.partial_paid_amount !== undefined
+      ? requiredNumber(body.partialPaidAmount ?? body.partial_paid_amount, "partial paid amount", 0)
+      : 0,
+    idempotencyKey: body.idempotencyKey === undefined ? undefined : assertUuid(body.idempotencyKey, "renewal request key"),
   };
   assertDueDateOrder(input.membershipStart, input.membershipDue);
-
-  // Fixed plans: never trust the client due date (a "1 Month" renew once could
-  // store a 1-day or 2-year due). Recalculate like member creation does.
-  if (input.planType && input.planType !== "Custom") {
-    input.membershipDue = calculatePlanDueDate(input.membershipStart, input.planType);
+  if (input.paymentStatus === "Partially Paid" && input.partialPaidAmount >= input.feesAmount) {
+    throw new ApiError(400, "INVALID_PARTIAL_AMOUNT", "Partial amount must be less than fees; use Paid if fully settled");
   }
-
-  if (input.paymentStatus === "Partially Paid" && input.collectedAmount < 1) {
+  if (input.paymentStatus === "Partially Paid" && input.partialPaidAmount < 1) {
     throw new ApiError(400, "INVALID_PARTIAL_AMOUNT", "Partial amount must be at least 1");
   }
-  // Upper bound is checked in renewMember against arrears + new cycle.
-
-  return input;
-}
-
-export function validateResendInput(body) {
-  return {
-    receiptId: assertUuid(body.receiptId ?? body.receipt_id, "receipt id"),
-    channel: body.channel ? assertEnum(body.channel, new Set(["auto", "sms", "email"]), "channel") : "auto",
-  };
-}
-
-export function validateStatementInput(body) {
-  return {
-    channel: body.channel ? assertEnum(body.channel, new Set(["auto", "sms", "email"]), "channel") : "auto",
-    dryRun: body.dryRun === true,
-  };
+  return { ...input, ...normalizeMemberPayment(input) };
 }
 
 export function validatePaymentReceiptInput(body) {
@@ -4979,71 +3827,23 @@ export function validatePaymentReceiptInput(body) {
     throw new ApiError(400, "INVALID_PAYMENT_NOTE", "Payment note must be 180 characters or less");
   }
 
-  const paidOn = requiredDate(body.paidOn ?? body.paid_on, "payment date");
-  if (paidOn > isoDateInTimeZone()) {
-    throw new ApiError(400, "INVALID_DATE", "Payment date cannot be in the future");
-  }
-
   return {
-    paidOn,
-    amount: requiredInteger(body.amount, "payment amount", 1, 1_000_000),
+    paidOn: requiredDate(body.paidOn ?? body.paid_on, "payment date"),
+    amount: requiredNumber(body.amount, "payment amount", 1, 1_000_000),
     method: assertEnum(body.method, PAYMENT_METHODS, "payment method"),
     note: note ?? "",
     receiptNo,
-    clientRequestId: optionalClientRequestId(body.clientRequestId ?? body.client_request_id),
+    idempotencyKey: assertUuid(body.idempotencyKey, "payment request key", "INVALID_PAYMENT_REQUEST_KEY"),
   };
 }
 
-function assertTestMessage(message, maxLength) {
-  if (message.length < SMS_MIN_LENGTH || message.length > maxLength) {
-    throw new ApiError(400, "INVALID_SMS_MESSAGE", `Test message must be ${SMS_MIN_LENGTH} to ${maxLength} characters`);
-  }
-}
-
-function optionalClientRequestId(value) {
-  if (value === undefined || value === null || value === "") {
-    return undefined;
-  }
-  const key = String(value);
-  if (key.length < 8 || key.length > 64) {
-    throw new ApiError(400, "INVALID_INPUT", "clientRequestId must be 8 to 64 characters");
-  }
-  return key;
-}
-
-// The idempotency columns may not exist yet (migration unapplied): probe once
-// and cache, so money writes keep working (without dedup) on old databases.
-const idempotencyProbe = {};
-async function idempotencyAvailable(env, table) {
-  const cached = idempotencyProbe[table];
-  const now = Date.now();
-  if (cached && now - cached.checkedAt < 5 * 60 * 1000) {
-    return cached.available;
-  }
-  // renewal_history carries two new columns (client_request_id + old_amount):
-  // both must exist before either is written.
-  const columns = table === "renewal_history" ? "client_request_id,old_amount" : "client_request_id";
-  try {
-    await supabaseJson(env, `/${table}?select=${columns}&limit=1`);
-    idempotencyProbe[table] = { available: true, checkedAt: now };
-    return true;
-  } catch {
-    idempotencyProbe[table] = { available: false, checkedAt: now };
-    return false;
-  }
-}
-
-function isUniqueViolation(error) {
-  return error instanceof ApiError && error.status === 409 && error.code === "23505";
-}
-
 function assertDueDateOrder(startDate, dueDate) {
-  if (dueDate <= startDate) {
-    throw new ApiError(400, "INVALID_MEMBERSHIP_DATES", "Due date must be after the start date");
+  if (dueDate < startDate) {
+    throw new ApiError(400, "INVALID_MEMBERSHIP_DATES", "Due date must be on or after the start date");
   }
 }
 
-export function calculatePlanDueDate(startDate, planType) {
+function calculatePlanDueDate(startDate, planType) {
   const months = FIXED_PLAN_MONTHS.get(planType);
   if (!months) {
     return startDate;
@@ -5065,45 +3865,32 @@ function daysInUtcMonth(year, monthIndex) {
 }
 
 function validateAttendanceInput(body) {
-  const visitDate = requiredDate(body.visitDate ?? body.visit_date, "visit date");
-  if (visitDate > isoDateInTimeZone()) {
-    throw new ApiError(400, "INVALID_DATE", "Visit date cannot be in the future");
-  }
   return {
     memberId: assertUuid(body.memberId ?? body.member_id, "member id"),
-    visitDate,
+    visitDate: requiredDate(body.visitDate ?? body.visit_date, "visit date"),
     weightKg: body.weightKg === undefined && body.weight_kg === undefined ? undefined : requiredNumber(body.weightKg ?? body.weight_kg, "weight", 20, 250),
   };
 }
 
 function validateSmsInput(body) {
   const message = requiredString(body.message, "message");
-  if (message.length < SMS_MIN_LENGTH || message.length > SMS_MAX_LENGTH) {
-    throw new ApiError(400, "INVALID_SMS_MESSAGE", `SMS message must be ${SMS_MIN_LENGTH} to ${SMS_MAX_LENGTH} characters`);
+  if (message.length < 12 || message.length > 320) {
+    throw new ApiError(400, "INVALID_SMS_MESSAGE", "SMS message must be 12 to 320 characters");
   }
-  // Idempotency key for double-tap / network-retry dedup. Optional for
-  // backwards compatibility; the frontend always sends one.
-  let clientRequestId;
-  if (body.clientRequestId !== undefined && body.clientRequestId !== null) {
-    clientRequestId = String(body.clientRequestId);
-    if (clientRequestId.length < 8 || clientRequestId.length > 64) {
-      throw new ApiError(400, "INVALID_INPUT", "clientRequestId must be 8 to 64 characters");
-    }
-  }
-  let channel = "sms";
-  if (body.channel !== undefined && body.channel !== null) {
-    const value = String(body.channel).trim().toLowerCase();
-    if (value !== "auto" && !NOTIFY_CHANNELS.has(value)) {
-      throw new ApiError(400, "INVALID_INPUT", "channel must be auto, whatsapp, sms, or email");
-    }
-    channel = value;
+  const type = body.type;
+  if (type && type !== "sms" && type !== "whatsapp" && type !== "both") {
+    throw new ApiError(400, "INVALID_MESSAGE_TYPE", "Type must be sms, whatsapp or both");
   }
   return {
     memberId: assertUuid(body.memberId ?? body.member_id, "member id"),
     message,
-    markReminder: body.markReminder === true,
-    clientRequestId,
-    channel,
+    type: type || "both",
+  };
+}
+
+function validateSmsMemberInput(body) {
+  return {
+    memberId: assertUuid(body.memberId ?? body.member_id, "member id"),
   };
 }
 
@@ -5113,112 +3900,35 @@ function generateReceiptNo(date = new Date()) {
   return `FW-R-${stamp}-${suffix}`;
 }
 
-function paymentStatusFromAmounts(feesAmount, collectedAmount) {
-  if (feesAmount <= 0 || collectedAmount >= feesAmount) {
-    return "Paid";
+function normalizeMemberPayment(input) {
+  const feesAmount = Math.max(0, Number(input.feesAmount) || 0);
+  if (feesAmount === 0 || input.paymentStatus === "Paid") {
+    return { ...input, feesAmount, paymentStatus: "Paid", partialPaidAmount: feesAmount, balanceAmount: 0 };
   }
-  return collectedAmount > 0 ? "Partially Paid" : "Pending";
-}
-
-// Money buckets — server mirror of frontend lib/money.ts. A member's money
-// is arrears + current cycle + advance credit, allocated oldest-first.
-// Renew never merges old and new money into one number.
-export function moneyNum(value) {
-  const parsed = Number(value);
-  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
-}
-
-export function memberBuckets(member) {
-  return {
-    fees: moneyNum(member.feesAmount),
-    partial: moneyNum(member.partialPaidAmount),
-    arrears: moneyNum(member.arrearsAmount),
-    advance: moneyNum(member.advanceAmount),
-  };
-}
-
-export function cycleDueOf(buckets) {
-  return Math.max(buckets.fees - buckets.partial, 0);
-}
-
-export function allocateMoney(arrears, cycleFee, cyclePaid, amount) {
-  let rest = moneyNum(amount);
-  const arrearsApplied = Math.min(moneyNum(arrears), rest);
-  rest -= arrearsApplied;
-  const cycleApplied = Math.min(Math.max(moneyNum(cycleFee) - moneyNum(cyclePaid), 0), rest);
-  rest -= cycleApplied;
-  return { arrearsApplied, cycleApplied, advanceApplied: rest, total: moneyNum(amount) };
-}
-
-export function statusFromBuckets(fees, partial, arrears, advance) {
-  if (moneyNum(arrears) + Math.max(moneyNum(fees) - moneyNum(partial), 0) <= 0) {
-    return "Paid";
+  if (input.paymentStatus === "Pending") {
+    return { ...input, feesAmount, partialPaidAmount: 0, balanceAmount: feesAmount };
   }
-  return moneyNum(partial) > 0 || moneyNum(advance) > 0 ? "Partially Paid" : "Pending";
+  const collected = Math.min(Math.max(0, Number(input.partialPaidAmount) || 0), feesAmount);
+  if (collected === 0) return { ...input, feesAmount, paymentStatus: "Pending", partialPaidAmount: 0, balanceAmount: feesAmount };
+  if (collected >= feesAmount) return { ...input, feesAmount, paymentStatus: "Paid", partialPaidAmount: feesAmount, balanceAmount: 0 };
+  return { ...input, feesAmount, partialPaidAmount: collected, balanceAmount: feesAmount - collected };
 }
 
-export function applyRenewalBuckets(buckets, newFees, collected, totalCollectedBefore) {
-  const fees = moneyNum(newFees);
-  const arrearsClosed = buckets.arrears + cycleDueOf(buckets);
-  const creditUsed = Math.min(buckets.advance, fees);
-  const allocation = allocateMoney(arrearsClosed, fees, creditUsed, collected);
-  const arrearsAmount = Math.max(arrearsClosed - allocation.arrearsApplied, 0);
-  const partialPaidAmount = creditUsed + allocation.cycleApplied;
-  const advanceAmount = buckets.advance - creditUsed + allocation.advanceApplied;
-  const balanceAmount = arrearsAmount + Math.max(fees - partialPaidAmount, 0);
-  return {
-    feesAmount: fees,
-    partialPaidAmount,
-    arrearsAmount,
-    advanceAmount,
-    balanceAmount,
-    totalCollected: moneyNum(totalCollectedBefore) + allocation.total,
-    paymentStatus: statusFromBuckets(fees, partialPaidAmount, arrearsAmount, advanceAmount),
-    arrearsClosed,
-    creditUsed,
-    allocation,
-  };
+function membershipStatusForDates(dueDate, paymentStatus, currentStatus, startDate = isoDateInTimeZone()) {
+  if (currentStatus === "Deleted" || currentStatus === "Suspended") return currentStatus;
+  const today = isoDateInTimeZone();
+  if (startDate > today) return "Scheduled";
+  if (dueDate < today || (dueDate === today && paymentStatus !== "Paid")) return "Expired";
+  return "Active";
 }
 
-export function receiptSplitText(allocation) {
-  const parts = [];
-  if (allocation.arrearsApplied > 0) parts.push(`old pending Rs.${allocation.arrearsApplied}`);
-  if (allocation.cycleApplied > 0) parts.push(`this plan Rs.${allocation.cycleApplied}`);
-  if (allocation.advanceApplied > 0) parts.push(`extra Rs.${allocation.advanceApplied}`);
-  parts.push(`total Rs.${allocation.total}`);
-  return parts.join(", ");
-}
-
-const bucketProbe = { checkedAt: 0, available: false };
-
-async function bucketColumnsAvailable(env) {
-  const now = Date.now();
-  if (now - bucketProbe.checkedAt < 5 * 60 * 1000) {
-    return bucketProbe.available;
-  }
-  try {
-    await supabaseJson(env, "/members?select=arrears_amount&limit=1");
-    await supabaseJson(env, "/payment_receipts?select=arrears_applied&limit=1");
-    await supabaseJson(env, "/renewal_history?select=collected_amount,collected_method&limit=1");
-    bucketProbe.checkedAt = now;
-    bucketProbe.available = true;
-    return true;
-  } catch {
-    bucketProbe.checkedAt = now;
-    bucketProbe.available = false;
-    return false;
-  }
-}
-
-function memberInputToDb(input) {
+export function memberProfileToDb(input) {
   return {
     name: input.name,
     phone: input.phone,
-    // Omit when absent: databases without the email column keep working.
-    ...(input.email !== undefined ? { email: input.email } : {}),
+    ...(input.email !== undefined ? { email: input.email?.trim().toLowerCase() || null } : {}),
     age: input.age,
     gender: input.gender,
-    join_date: input.joinDate,
     weight_kg: input.weightKg,
     height_cm: input.heightCm,
     goal: input.goal,
@@ -5228,30 +3938,28 @@ function memberInputToDb(input) {
     warmup_exercises: input.warmupExercises ?? null,
     flexibility_training: input.flexibilityTraining ?? null,
     cardio_training: input.cardioTraining ?? null,
+    avatar: input.avatar ?? null,
+    training_type: input.trainingType,
+    address: input.address,
+    sms_reminder_opt_in: input.smsReminderOptIn,
+    whatsapp_reminder_opt_in: input.whatsappReminderOptIn,
+    whatsapp_receipt_opt_in: input.whatsappReceiptOptIn,
+    sms_receipt_opt_in: input.smsReceiptOptIn,
+    email_receipt_opt_in: input.emailReceiptOptIn,
+  };
+}
+
+function memberInputToDb(input) {
+  return {
+    ...memberProfileToDb(input),
+    join_date: input.joinDate,
     plan_type: input.planType,
     membership_start: input.membershipStart,
     membership_due: input.membershipDue,
     fees_amount: input.feesAmount,
     payment_status: input.paymentStatus,
-    // Omit when no photo: databases without the avatar column keep working,
-    // and editing a member no longer wipes their existing photo with null.
-    ...(input.avatar !== undefined ? { avatar: input.avatar } : {}),
-    training_type: input.trainingType,
-    address: input.address,
     partial_paid_amount: input.partialPaidAmount,
     balance_amount: input.balanceAmount,
-  };
-}
-
-function paymentReceiptInputToDb(memberId, ownerUserId, input, receiptNo) {
-  return {
-    member_id: memberId,
-    owner_user_id: ownerUserId,
-    receipt_no: receiptNo,
-    paid_on: input.paidOn,
-    amount: input.amount,
-    method: input.method,
-    note: input.note ?? "",
   };
 }
 
@@ -5282,15 +3990,21 @@ function mapMember(row) {
     paymentStatus: row.payment_status,
     status: row.status,
     smsSent3days: row.sms_sent_3days,
+    smsReminderOptIn: row.sms_reminder_opt_in ?? false,
+    whatsappReminderOptIn: row.whatsapp_reminder_opt_in ?? false,
+    whatsappReceiptOptIn: row.whatsapp_receipt_opt_in ?? false,
+    smsReceiptOptIn: row.sms_receipt_opt_in ?? false,
+    emailReceiptOptIn: row.email_receipt_opt_in ?? false,
+    previousAccessUntil: row.previous_access_until ?? undefined,
+    smsReminderConsentAt: row.sms_reminder_consent_at ?? undefined,
+    whatsappReminderConsentAt: row.whatsapp_reminder_consent_at ?? undefined,
     ownerUserId: row.owner_user_id ?? undefined,
     avatar: row.avatar ?? undefined,
     trainingType: row.training_type,
     address: row.address,
     partialPaidAmount: Number(row.partial_paid_amount || 0),
+    openingBalanceAmount: Number(row.opening_balance_amount || 0),
     balanceAmount: Number(row.balance_amount || 0),
-    arrearsAmount: Number(row.arrears_amount || 0),
-    advanceAmount: Number(row.advance_amount || 0),
-    totalCollected: Number(row.total_collected || 0),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -5302,13 +4016,21 @@ function mapPaymentReceipt(row) {
     memberId: row.member_id,
     receiptNo: row.receipt_no,
     paidOn: row.paid_on,
+    membershipStart: row.membership_start ?? undefined,
     amount: Number(row.amount || 0),
+    openingBalanceAmount: Number(row.opening_balance_amount || 0),
     method: row.method,
     note: row.note || "",
+    deliveryStatus: row.payment_receipt_deliveries?.status,
+    deliveryError: row.payment_receipt_deliveries?.last_error_code ?? undefined,
+    deliveryChannels: Array.isArray(row.payment_receipt_channel_deliveries)
+      ? row.payment_receipt_channel_deliveries.map((delivery) => ({
+        channel: delivery.channel,
+        status: delivery.status,
+        error: delivery.last_error_code ?? undefined,
+      }))
+      : [],
     createdAt: row.created_at,
-    arrearsApplied: row.arrears_applied == null ? undefined : Number(row.arrears_applied),
-    cycleApplied: row.cycle_applied == null ? undefined : Number(row.cycle_applied),
-    advanceApplied: row.advance_applied == null ? undefined : Number(row.advance_applied),
   };
 }
 
@@ -5317,16 +4039,13 @@ function mapRenewalHistory(row) {
     id: row.id,
     memberId: row.member_id,
     oldPlanType: row.old_plan_type,
-    oldAmount: Number(row.old_amount || 0),
     newPlanType: row.new_plan_type,
     oldStartDate: row.old_start_date,
     oldDueDate: row.old_due_date,
     newStartDate: row.new_start_date,
     newDueDate: row.new_due_date,
     amount: Number(row.amount || 0),
-    arrearsCarried: Number(row.arrears_carried || 0),
     paymentStatus: row.payment_status,
-    collectedAmount: row.collected_amount === null || row.collected_amount === undefined ? undefined : Number(row.collected_amount),
     renewedOn: row.renewed_on,
     createdAt: row.created_at,
   };
@@ -5353,10 +4072,16 @@ function optionalText(value) {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
 }
 
-function assertMaxLength(value, max, label) {
-  if (value !== undefined && value !== null && String(value).length > max) {
-    throw new ApiError(400, "INVALID_INPUT", `${label} is too long (max ${max} characters)`);
+function optionalBoolean(value, label) {
+  if (value === undefined) return false;
+  if (typeof value !== "boolean") {
+    throw new ApiError(400, "INVALID_INPUT", `${label} must be true or false`);
   }
+  return value;
+}
+
+function memberBooleanInput(body, camelCaseKey, snakeCaseKey) {
+  return Object.prototype.hasOwnProperty.call(body, camelCaseKey) ? body[camelCaseKey] : body[snakeCaseKey];
 }
 
 function requiredNumber(value, label, min, max = Number.POSITIVE_INFINITY) {
@@ -5367,20 +4092,16 @@ function requiredNumber(value, label, min, max = Number.POSITIVE_INFINITY) {
   return number;
 }
 
-// Gym money is whole rupees everywhere: no paise in, no decimals out.
-function requiredInteger(value, label, min, max = Number.POSITIVE_INFINITY) {
-  const number = requiredNumber(value, label, min, max);
-  if (!Number.isInteger(number)) {
-    throw new ApiError(400, "INVALID_INPUT", `${label} must be whole rupees`);
-  }
-  return number;
-}
-
 function requiredDate(value, label) {
   if (typeof value !== "string" || !isRealIsoDate(value)) {
     throw new ApiError(400, "INVALID_DATE", `${label} must use yyyy-mm-dd`);
   }
   return value;
+}
+
+function optionalDateParam(url, name) {
+  const value = url.searchParams.get(name);
+  return value === null || value === "" ? null : requiredDate(value, name);
 }
 
 function isRealIsoDate(value) {
@@ -5398,9 +4119,9 @@ function assertEnum(value, allowed, label) {
   return value;
 }
 
-function assertUuid(value, label) {
+function assertUuid(value, label, code = "INVALID_ID") {
   if (typeof value !== "string" || !UUID_RE.test(value)) {
-    throw new ApiError(400, "INVALID_ID", `${label} is invalid`);
+    throw new ApiError(400, code, `${label} is invalid`);
   }
   return value;
 }
@@ -5432,18 +4153,15 @@ function toDbColumn(column) {
     createdAt: "created_at",
     updatedAt: "updated_at",
   };
-  const safe = columns[column];
-  if (!safe) {
-    throw new ApiError(400, "INVALID_FILTER", `Unknown sort column: ${column}`);
-  }
-  return safe;
+  const safe = columns[column] ?? column;
+  return /^[a-z_]+$/.test(safe) ? safe : "created_at";
 }
 
-export function addDays(date, days) {
+function addDays(date, days) {
   return new Date(date.getTime() + days * ONE_DAY_MS);
 }
 
-export function isoDateInTimeZone(date = new Date()) {
+function isoDateInTimeZone(date = new Date()) {
   const parts = new Intl.DateTimeFormat("en-CA", {
     timeZone: TIME_ZONE,
     year: "numeric",
@@ -5454,32 +4172,23 @@ export function isoDateInTimeZone(date = new Date()) {
   return `${values.year}-${values.month}-${values.day}`;
 }
 
-function jsonResponse(request, env, payload, status = 200) {
+function jsonResponse(request, env, payload, status = 200, additionalHeaders = {}) {
   return new Response(JSON.stringify(payload), {
     status,
     headers: {
       ...corsHeaders(request, env),
+      ...additionalHeaders,
       "Content-Type": "application/json; charset=utf-8",
     },
   });
 }
 
 function errorResponse(request, env, error) {
-  const apiError = error instanceof ApiError
-    ? error
-    : new ApiError(500, "INTERNAL_ERROR", "Something went wrong. Please try again.");
+  const apiError = error instanceof ApiError 
+    ? error 
+    : new ApiError(500, "INTERNAL_ERROR", error instanceof Error ? error.message : "Internal server error");
   if (!(error instanceof ApiError)) {
     logError("unhandled_request_error", error);
-  }
-
-  // Raw Postgres/PostgREST codes leak internals: sanitize at the boundary,
-  // keep the detail in server logs. Internal handlers match codes before here.
-  let code = apiError.code;
-  let message = apiError.message;
-  if (/^(PGRST\d+|\d{5})$/.test(code)) {
-    logError("sanitized_upstream_error", error, { code, status: apiError.status });
-    code = apiError.status === 409 ? "CONFLICT" : apiError.status >= 500 ? "UPSTREAM_ERROR" : "INVALID_INPUT";
-    message = apiError.status === 409 ? "This record conflicts with existing data" : apiError.status >= 500 ? "A backend service failed. Please try again." : "The request was invalid";
   }
 
   return jsonResponse(
@@ -5488,11 +4197,12 @@ function errorResponse(request, env, error) {
     {
       success: false,
       error: {
-        code,
-        message,
+        code: apiError.code,
+        message: apiError.message,
       },
     },
     apiError.status,
+    apiError.retryAfterSeconds ? { "Retry-After": String(apiError.retryAfterSeconds) } : {},
   );
 }
 
@@ -5508,8 +4218,9 @@ function corsHeaders(request, env) {
   );
 
   const headers = {
-    "Access-Control-Allow-Methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS",
-    "Access-Control-Allow-Headers": "Authorization,Content-Type",
+    "Access-Control-Allow-Methods": "GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS",
+    "Access-Control-Allow-Headers": "Authorization,Content-Type,Idempotency-Key",
+    "Access-Control-Expose-Headers": "Retry-After",
     "Access-Control-Max-Age": "86400",
     Vary: "Origin",
   };
@@ -5522,11 +4233,6 @@ function corsHeaders(request, env) {
 
 function normalizeOrigins(origins) {
   return origins.map((origin) => origin.trim().replace(/\/$/, "")).filter(Boolean);
-}
-
-function maskPhone(phone) {
-  const digits = String(phone ?? "").replace(/\D/g, "");
-  return digits.length <= 4 ? "***" : `***${digits.slice(-4)}`;
 }
 
 function addLog(level, event, message, details) {
@@ -5560,74 +4266,89 @@ function logError(event, error, details = {}) {
   addLog("error", event, message, details);
 }
 
-async function getSystemSettings(env, options = {}) {
+async function getSystemSettings(env) {
   try {
-    const rows = await supabaseJson(env, "/system_settings?select=key,value");
-    const settings = {};
-    for (const row of rows ?? []) {
-      if (row && typeof row.key === "string") {
-        settings[row.key] = row.value ?? "";
-      }
+    const rows = await supabaseJson(env, "/whatsapp_sessions?key=eq.system_config_settings&select=value");
+    if (rows && rows[0] && rows[0].value) {
+      return typeof rows[0].value === 'string' ? JSON.parse(rows[0].value) : rows[0].value;
     }
-    return settings;
   } catch (err) {
     logError("get_system_settings_failed", err);
-    if (options.required === true) {
-      throw new ApiError(503, "SETTINGS_UNAVAILABLE", "System settings are unreachable. Please try again.");
-    }
   }
   return {};
 }
 
 async function saveSystemSettings(env, settings) {
-  const keys = [
-    "sms_enabled",
+  const secretKeys = new Set([
+    "whatsapp_gateway_token",
+    "whatsapp_token",
+    "fast2sms_api_key",
     "smsgate_username",
     "smsgate_password",
     "smsgate_device_id",
-    "smsgate_sim_number",
-    "wa_enabled",
-    "wa_base_url",
-    "wa_api_key",
-    "wa_session_id",
-    "email_enabled",
-    "appscript_url",
-    "appscript_secret",
-    "notify_channel_order",
+    "twilio_auth_token",
+  ]);
+  const keys = [
+    "developer_alert_whatsapp",
+    "sms_enabled",
+    "whatsapp_enabled",
+    "whatsapp_provider",
+    "whatsapp_gateway_url",
+    "whatsapp_gateway_token",
+    "whatsapp_instance_id",
+    "whatsapp_token",
+    "fast2sms_api_key",
     "db_keep_alive_enabled",
     "sms_auto_reminder_paused",
-    "sms_last_dueday_run",
-    "sms_dueday_progress",
-    "sms_last_run_at",
-    "sms_last_run_sent",
-    "sms_last_run_failed",
-    "sms_last_run_queued",
-    "sms_last_run_skipped",
-    "sms_last_run_error",
-    "sms_last_retry_run",
-    "sms_last_retry_sent",
-    "expiry_last_run_at",
-    "expiry_last_run_changed",
-    "trainer_emails_extra",
+    "whatsapp_auto_reminder_paused",
+    "sms_provider",
+    "smsgate_username",
+    "smsgate_password",
+    "smsgate_device_id",
+    "twilio_account_sid",
+    "twilio_auth_token",
+    "twilio_from_number",
   ];
 
-  const rows = [];
+  const currentSettings = await getSystemSettings(env);
+  const updatedSettings = { ...currentSettings };
   for (const key of keys) {
-    if (settings[key] !== undefined) {
-      rows.push({ key, value: String(settings[key]) });
+    if (settings[key] === undefined) continue;
+    const rawValue = String(settings[key]).trim();
+    if (key === "developer_alert_whatsapp" && rawValue) {
+      const phone = normalizeTrainerWhatsAppPhone(rawValue);
+      if (!phone) throw new ApiError(400, "INVALID_ALERT_PHONE", "Enter a valid Indian WhatsApp number.");
+      updatedSettings[key] = phone;
+      continue;
     }
-  }
-  if (rows.length === 0) {
-    return 0;
+    if (key === "whatsapp_gateway_url" && rawValue) {
+      let parsedUrl;
+      try {
+        parsedUrl = new URL(rawValue);
+      } catch {
+        throw new ApiError(400, "INVALID_GATEWAY_URL", "Enter a valid http:// or https:// WhatsApp gateway URL");
+      }
+      if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+        throw new ApiError(400, "INVALID_GATEWAY_URL", "WhatsApp gateway URL must use http:// or https://");
+      }
+      updatedSettings[key] = rawValue.replace(/\/$/, "");
+      continue;
+    }
+    if (secretKeys.has(key) && rawValue === "") {
+      continue;
+    }
+    updatedSettings[key] = rawValue;
   }
 
-  await supabaseJson(env, "/system_settings", {
+  await supabaseJson(env, "/whatsapp_sessions", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       "Prefer": "resolution=merge-duplicates"
     },
-    body: JSON.stringify(rows)
+    body: JSON.stringify({
+      key: "system_config_settings",
+      value: updatedSettings
+    })
   });
-  return rows.length;
 }

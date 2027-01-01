@@ -1,17 +1,16 @@
 import type { User } from "@supabase/supabase-js";
 import { Loader2 } from "lucide-react";
-import { lazy, Suspense, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { motion } from "motion/react";
 import { ErrorBoundary } from "./components/layout/ErrorBoundary";
 import { api, isApiConfigured } from "./lib/api";
 import { isSupabaseConfigured, supabase } from "./lib/supabase";
 import { Dashboard } from "./pages/Dashboard";
+import { DeveloperDashboard } from "./pages/DeveloperDashboard";
+import { Login } from "./pages/Login";
+import { ResetPassword } from "./pages/ResetPassword";
 import { useAppStore } from "./store/useAppStore";
 import type { Trainer } from "./types";
-
-const DeveloperDashboard = lazy(() => import("./pages/DeveloperDashboard").then((module) => ({ default: module.DeveloperDashboard })));
-const Login = lazy(() => import("./pages/Login").then((module) => ({ default: module.Login })));
-const ResetPassword = lazy(() => import("./pages/ResetPassword").then((module) => ({ default: module.ResetPassword })));
 
 function metadataString(metadata: Record<string, unknown>, key: string): string | undefined {
   const value = metadata[key];
@@ -37,9 +36,17 @@ function trainerFromUser(user: User): Trainer {
   };
 }
 
+function SkipLink() {
+  return (
+    <a className="skip-link" href="#main-content">
+      Skip to main content
+    </a>
+  );
+}
+
 function SessionSplash({ slow }: { slow?: boolean }) {
   return (
-    <main className="grid min-h-dvh place-items-center bg-[#080A16] px-4 text-center relative overflow-hidden">
+    <main id="main-content" tabIndex={-1} className="grid min-h-screen place-items-center bg-[#080A16] px-4 text-center relative overflow-hidden">
       {/* Background radial glow */}
       <div className="absolute inset-0 bg-[radial-gradient(circle_at_center,rgba(219,39,119,0.12)_0%,transparent_65%)] pointer-events-none" />
       
@@ -137,6 +144,11 @@ function App() {
   const path = window.location.pathname;
   const [checkingSession, setCheckingSession] = useState(() => isSupabaseConfigured && path !== "/reset-password");
   const [slowConnection, setSlowConnection] = useState(false);
+  const trainerId = trainer?.id;
+
+  useEffect(() => {
+    if (trainerId) window.scrollTo(0, 0);
+  }, [trainerId]);
 
   useEffect(() => {
     if (path === "/reset-password" || !isSupabaseConfigured || !supabase) {
@@ -175,19 +187,15 @@ function App() {
           return;
         }
 
-        const userPromise = authClient.auth.getUser();
-        const rolePromise = isApiConfigured ? api.me() : null;
-        const [{ data: userData, error: userError }, roleResult] = await Promise.all([
-          userPromise,
-          rolePromise,
-        ]);
+        const { data: userData, error: userError } = await authClient.auth.getUser();
         if (userError || !userData.user) {
           throw userError || new Error("No user found");
         }
 
-        if (roleResult) {
+        if (isApiConfigured) {
+          const { trainer: verifiedTrainer } = await api.me();
           if (mounted) {
-            setTrainer(roleResult.trainer);
+            setTrainer(verifiedTrainer);
           }
           return;
         }
@@ -230,18 +238,22 @@ function App() {
 
   if (checkingSession) {
     return (
-      <ErrorBoundary>
-        <SessionSplash slow={slowConnection} />
-      </ErrorBoundary>
+      <>
+        <SkipLink />
+        <ErrorBoundary>
+          <SessionSplash slow={slowConnection} />
+        </ErrorBoundary>
+      </>
     );
   }
 
   return (
-    <ErrorBoundary>
-      <Suspense fallback={<SessionSplash />}>
+    <>
+      <SkipLink />
+      <ErrorBoundary>
         {path === "/reset-password" ? <ResetPassword /> : trainer?.role === "developer" ? <DeveloperDashboard /> : trainer ? <Dashboard /> : <Login />}
-      </Suspense>
-    </ErrorBoundary>
+      </ErrorBoundary>
+    </>
   );
 }
 
