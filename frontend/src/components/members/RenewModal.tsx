@@ -1,7 +1,7 @@
-import { useEffect, useState } from "react";
-import { paymentMethodOptions, type Member, type PaymentMethod, type PaymentStatus, type PlanType, type RenewalHistoryEntry } from "../../types";
-import { allocatePayment, cycleDue } from "../../lib/money";
-import { calculateDueDate, calculateNextRenewalStart, cn, formatCurrency, formatDisplayDate, todayISO } from "../../lib/utils";
+import { useEffect, useRef, useState } from "react";
+import { paymentMethodOptions, type Member, type PaymentMethod, type PaymentStatus, type PlanType } from "../../types";
+import { getMemberPendingAmount } from "../../lib/analytics";
+import { calculateRenewalDueDate, calculateNextRenewalStart, cn, formatCurrency } from "../../lib/utils";
 import { Button } from "../ui/Button";
 import { Input } from "../ui/Input";
 import { Modal } from "../ui/Modal";
@@ -9,172 +9,160 @@ import { Modal } from "../ui/Modal";
 interface RenewModalProps {
   open: boolean;
   member: Member;
-  renewalHistory: RenewalHistoryEntry[];
   onClose: () => void;
-  onConfirm: (memberId: string, start: string, due: string, feesAmount: number, planType: PlanType, paymentStatus: PaymentStatus, collectedAmount: number, method: PaymentMethod, clientRequestId: string) => Promise<void>;
+  onConfirm: (memberId: string, start: string, due: string, feesAmount: number, planType: PlanType, paymentStatus: PaymentStatus, partialPaidAmount: number, paymentMethod: PaymentMethod, idempotencyKey: string) => Promise<void>;
 }
 
-const planOptions: PlanType[] = ["1 Month", "3 Months", "6 Months", "1 Year", "Custom"];
+const planOptions: PlanType[] = ["1 Month", "2 Months", "3 Months", "6 Months", "1 Year", "Custom"];
 
-// Base plan fee for the default: the last renewal's fee. member.feesAmount is
-// the current cycle fee (arrears live in their own bucket), so for a member
-// who never renewed it is the join fee — the right default either way.
-function defaultRenewalFee(member: Member, history: RenewalHistoryEntry[]): number {
-  const latest = history.reduce<RenewalHistoryEntry | null>(
-    (best, entry) => (!best || entry.renewedOn > best.renewedOn ? entry : best),
-    null,
-  );
-  return latest ? latest.amount : member.feesAmount;
-}
-
-export function RenewModal({ open, member, renewalHistory, onClose, onConfirm }: RenewModalProps) {
+export function RenewModal({ open, member, onClose, onConfirm }: RenewModalProps) {
   const [planType, setPlanType] = useState<PlanType>(member.planType);
   const [membershipStart, setMembershipStart] = useState<string>(() => calculateNextRenewalStart(member));
   const [membershipDue, setMembershipDue] = useState<string>(() =>
-    calculateDueDate(calculateNextRenewalStart(member), member.planType)
+    calculateRenewalDueDate(calculateNextRenewalStart(member), member.planType, member)
   );
-  const [feesAmount, setFeesAmount] = useState<number>(() => defaultRenewalFee(member, renewalHistory));
+  const [feesAmount, setFeesAmount] = useState<number>(member.feesAmount);
   const [paymentStatus, setPaymentStatus] = useState<PaymentStatus>("Pending");
-  const [collectedAmount, setCollectedAmount] = useState<number>(0);
-  const [method, setMethod] = useState<PaymentMethod>("Cash");
+  const [partialPaidAmount, setPartialPaidAmount] = useState<number>(0);
+  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>("Cash");
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [overlapAck, setOverlapAck] = useState(false);
-  const overlapsCurrentPlan = Boolean(membershipStart) && membershipStart <= member.membershipDue;
-  const endsInPast = Boolean(membershipDue) && membershipDue < todayISO();
-  // One idempotency key per modal open (the modal remounts every open): every
-  // submit attempt of this renewal shares it, so double-taps and timeout
-  // retaps hit the server dedup instead of renewing twice.
-  const [requestKey] = useState(() => crypto.randomUUID());
+  const [formError, setFormError] = useState<string | null>(null);
+  const renewalSubmissionInFlight = useRef(false);
+  const renewalRequest = useRef<{ fingerprint: string; key: string } | null>(null);
 
-  // Old dues close into arrears at renew; advance credit offsets the new fee.
-  // Shown as three numbers, never one opaque total.
-  const arrears = Math.max(member.arrearsAmount ?? 0, 0);
-  const advance = Math.max(member.advanceAmount ?? 0, 0);
-  const closingDue = cycleDue({ feesAmount: member.feesAmount, partialPaidAmount: member.partialPaidAmount });
-  const arrearsClosed = arrears + closingDue;
-  const safeFees = Number.isFinite(feesAmount) ? Math.max(Math.floor(feesAmount), 0) : 0;
-  const creditUsed = Math.min(advance, safeFees);
-  const totalOwed = arrearsClosed + Math.max(safeFees - creditUsed, 0);
-  const collected = Number.isFinite(collectedAmount) ? Math.max(Math.floor(collectedAmount), 0) : 0;
-  const preview = allocatePayment(arrearsClosed, safeFees, creditUsed, paymentStatus === "Pending" ? 0 : collected);
-  const advanceAfter = advance - creditUsed + preview.advanceApplied;
+  useEffect(() => {
+    if (!open) return;
+    if (!renewalRequest.current) {
+      const nextStart = calculateNextRenewalStart(member);
+      setPlanType(member.planType);
+      setMembershipStart(nextStart);
+      setMembershipDue(calculateRenewalDueDate(nextStart, member.planType, member));
+      setFeesAmount(member.feesAmount);
+      setPaymentStatus("Pending");
+      setPartialPaidAmount(0);
+      setPaymentMethod("Cash");
+      setFormError(null);
+    }
+    setLoading(false);
+  }, [open, member.id]);
 
   // Auto-calculate due date when start date or plan type changes
   useEffect(() => {
     if (planType !== "Custom" && membershipStart) {
-      setMembershipDue(calculateDueDate(membershipStart, planType));
+      setMembershipDue(calculateRenewalDueDate(membershipStart, planType, member));
     }
-  }, [membershipStart, planType]);
+  }, [membershipStart, member.id, member.membershipDue, member.membershipStart, member.planType, planType]);
 
-  // Reset collected amount when payment status changes to Pending
+  // Reset partial amount when payment status changes away from Partially Paid
   useEffect(() => {
-    if (paymentStatus === "Pending") {
-      setCollectedAmount(0);
-    } else if (paymentStatus === "Paid") {
-      setCollectedAmount(totalOwed);
+    if (paymentStatus !== "Partially Paid") {
+      setPartialPaidAmount(0);
     }
-    // totalOwed is derived; sync only on status flip to avoid clobbering typing.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [paymentStatus]);
+
+  useEffect(() => {
+    if (paymentStatus === "Partially Paid" && feesAmount <= 1) {
+      setPaymentStatus(feesAmount === 0 ? "Paid" : "Pending");
+    }
+  }, [feesAmount, paymentStatus]);
+
+  // Only set default fees when the modal first opens (not on every plan change)
+  // This prevents overwriting custom amounts trainers have entered
 
   async function handleRenewSubmit(e: React.FormEvent) {
     e.preventDefault();
-    setError(null);
-    if (!membershipStart || !membershipDue) {
-      setError("Pick the plan start and end dates.");
+    if (loading || renewalSubmissionInFlight.current) return;
+    setFormError(null);
+    if (membershipDue < membershipStart) {
+      setFormError("The plan end date must be on or after its start date.");
       return;
     }
-    if (membershipDue <= membershipStart) {
-      setError("Plan end date must be after the start date.");
+    if (feesAmount < 0 || !Number.isFinite(feesAmount)) {
+      setFormError("Enter a valid membership fee.");
       return;
     }
-    if (endsInPast) {
-      setError("Plan end date is in the past — pick a future end date.");
+    if (paymentStatus === "Partially Paid" && (partialPaidAmount < 1 || partialPaidAmount >= feesAmount)) {
+      setFormError("Collected amount must be greater than zero and less than the full fee.");
       return;
     }
-    if (overlapsCurrentPlan && !overlapAck) {
-      setError("Start date overlaps the current plan — tick the box below to confirm.");
-      return;
-    }
-    if (!Number.isFinite(feesAmount) || feesAmount < 0) {
-      setError("Renewal fees must be zero or more.");
-      return;
-    }
-    if (paymentStatus === "Paid" && collected < totalOwed) {
-      setError(`Paid needs at least ${formatCurrency(totalOwed)} collected; use Half Paid instead.`);
-      return;
-    }
-    if (paymentStatus === "Partially Paid" && (collected < 1 || collected >= totalOwed)) {
-      setError(`Collected amount must be between ₹1 and ${formatCurrency(Math.max(totalOwed - 1, 0))}.`);
-      return;
-    }
+    renewalSubmissionInFlight.current = true;
     setLoading(true);
+    const requestValues = {
+      memberId: member.id,
+      membershipStart,
+      membershipDue,
+      feesAmount,
+      planType,
+      paymentStatus,
+      partialPaidAmount: paymentStatus === "Partially Paid" ? partialPaidAmount : 0,
+      paymentMethod,
+    };
+    const fingerprint = JSON.stringify(requestValues);
+    const requestKey = renewalRequest.current?.fingerprint === fingerprint
+      ? renewalRequest.current.key
+      : crypto.randomUUID();
+    renewalRequest.current = { fingerprint, key: requestKey };
     try {
       await onConfirm(
         member.id,
         membershipStart,
         membershipDue,
-        safeFees,
+        feesAmount,
         planType,
         paymentStatus,
-        paymentStatus === "Pending" ? 0 : collected,
-        method,
-        requestKey
+        requestValues.partialPaidAmount,
+        paymentMethod,
+        requestKey,
       );
+      renewalRequest.current = null;
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Unable to renew membership");
+      setFormError(err instanceof Error ? err.message : "Renewal could not be confirmed. Check the member record before trying again.");
     } finally {
+      renewalSubmissionInFlight.current = false;
       setLoading(false);
     }
   }
 
   const isCustomPlan = planType === "Custom";
-  const showCollected = paymentStatus !== "Pending";
+  const isPartiallyPaid = paymentStatus === "Partially Paid";
+  const currentOpenBalance = getMemberPendingAmount(member);
+  const renewalCycleBalance = feesAmount <= 0 || paymentStatus === "Paid"
+    ? 0
+    : paymentStatus === "Pending"
+      ? Math.max(0, feesAmount)
+      : Math.max(0, feesAmount - partialPaidAmount);
+  const postRenewalBalance = currentOpenBalance + renewalCycleBalance;
 
   return (
-    <Modal open={open} title="Renew Membership" onClose={onClose} disableBackdropClose>
+    <Modal open={open} title="Renew Membership" onClose={onClose} closeDisabled={loading}>
       <form onSubmit={handleRenewSubmit} className="flex flex-col gap-4">
         <div className="rounded-[var(--radius-card)] bg-brand-primary-light/40 border border-brand-primary/10 p-3 lg:p-4 text-brand-primary">
-          <p className="text-[12px] font-bold uppercase tracking-wider">Where The Money Goes</p>
+          <p className="text-[12px] font-bold uppercase tracking-wider">Current Membership Info</p>
           <div className="mt-2 text-[14px] font-bold grid grid-cols-2 gap-2">
             <div>
-              <span className="text-[11px] font-semibold text-text-muted block">MEMBER</span>
-              {member.name} · {member.regNo}
+              <span className="text-[11px] font-semibold text-text-muted block">REG NO</span>
+              {member.regNo}
             </div>
             <div>
-              <span className="text-[11px] font-semibold text-text-muted block">CURRENT DUE DATE</span>
-              {formatDisplayDate(member.membershipDue)}
+              <span className="text-[11px] font-semibold text-text-muted block">MEMBER NAME</span>
+              {member.name}
             </div>
             <div>
-              <span className="text-[11px] font-semibold text-text-muted block">OLD PENDING (STAYS SEPARATE)</span>
-              {arrearsClosed > 0 ? formatCurrency(arrearsClosed) : "Clear"}
+              <span className="text-[11px] font-semibold text-text-muted block">CURRENT PLAN</span>
+              {member.planType} ({formatCurrency(member.feesAmount)})
             </div>
             <div>
-              <span className="text-[11px] font-semibold text-text-muted block">NEW PLAN FEE</span>
-              {formatCurrency(safeFees)}
-              {creditUsed > 0 ? ` (−${formatCurrency(creditUsed)} advance credit)` : ""}
-            </div>
-            {advance > 0 ? (
-              <div>
-                <span className="text-[11px] font-semibold text-text-muted block">EXTRA PAID BEFORE</span>
-                {formatCurrency(advance)}
-              </div>
-            ) : null}
-            <div>
-              <span className="text-[11px] font-semibold text-text-muted block">TOTAL TO COLLECT</span>
-              {formatCurrency(totalOwed)}
+              <span className="text-[11px] font-semibold text-text-muted block">EXPIRED ON</span>
+              {member.membershipDue}
             </div>
           </div>
+          {currentOpenBalance > 0 && (
+            <div className="mt-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[12px] font-semibold text-amber-900">
+              Carried prior balance: <strong>{formatCurrency(currentOpenBalance)}</strong> remains payable after renewal (total open balance: <strong>{formatCurrency(postRenewalBalance)}</strong>).
+            </div>
+          )}
         </div>
-
-        {arrearsClosed > 0 ? (
-          <p className="rounded-[var(--radius-card)] border border-amber-200 bg-amber-50 px-3 py-2.5 text-[13px] font-bold text-amber-800">
-            {formatCurrency(arrearsClosed)} old pending stays separate — it is
-            collected first and never disappears.
-          </p>
-        ) : null}
 
         <div className="grid gap-3 sm:grid-cols-2">
           <label className="grid gap-2 text-[14px] font-semibold lg:text-[15px] text-text-primary">
@@ -206,7 +194,6 @@ export function RenewModal({ open, member, renewalHistory, onClose, onConfirm }:
             required
             readOnly={!isCustomPlan}
             value={membershipDue}
-            min={isCustomPlan ? membershipStart : undefined}
             onChange={(e) => setMembershipDue(e.target.value)}
             className={cn(!isCustomPlan && "bg-slate-50 cursor-not-allowed text-text-muted")}
           />
@@ -221,7 +208,7 @@ export function RenewModal({ open, member, renewalHistory, onClose, onConfirm }:
             onChange={(e) => setFeesAmount(Number(e.target.value))}
           />
 
-          {/* ── Payment Status ── Trainer must explicitly select */}
+          {/* ── Payment Status ── Trainer must explicitly select; no longer auto-set to Paid */}
           <label className="grid gap-2 text-[14px] font-semibold lg:text-[15px] text-text-primary sm:col-span-2">
             Payment Status
             <select
@@ -229,77 +216,43 @@ export function RenewModal({ open, member, renewalHistory, onClose, onConfirm }:
               value={paymentStatus}
               onChange={(e) => setPaymentStatus(e.target.value as PaymentStatus)}
             >
-              <option value="Paid">Paid – Member has paid in full</option>
-              <option value="Pending">Not Paid – Money not yet collected</option>
-              <option value="Partially Paid" disabled={totalOwed < 2}>
-                Half Paid – Member paid part of the fees{totalOwed < 2 ? " (needs total ≥ ₹2)" : ""}
-              </option>
+              <option value="Paid">✅ Paid – Member has paid in full</option>
+              <option value="Pending">⏳ Pending – Payment not yet collected</option>
+              <option value="Partially Paid" disabled={feesAmount <= 1}>💰 Partially Paid – Member paid part of the fees</option>
             </select>
             {paymentStatus === "Pending" && (
               <p className="text-[12px] font-normal text-amber-600 mt-1">
-                Status will be saved as <strong>Not Paid</strong>. Update once the member pays.
+                ⚠️ Status will be saved as <strong>Pending</strong>. Update once the member pays.
               </p>
             )}
           </label>
 
-          {/* ── Collected amount (Paid may exceed the total: overflow = advance) ── */}
-          {showCollected ? (
+          {/* ── Partial amount input (only shown when Partially Paid) ── */}
+          {isPartiallyPaid && (
             <Input
-              label={`Amount Collected (₹)${paymentStatus === "Paid" ? " — extra money = next plan" : ` — Remaining: ${formatCurrency(Math.max(totalOwed - collected, 0))}`}`}
+              label={`Amount Collected (₹) — Remaining Balance: ₹${Math.max(feesAmount - partialPaidAmount, 0)}`}
               type="number"
               required
-              min={paymentStatus === "Paid" ? totalOwed : 1}
-              max={paymentStatus === "Paid" ? undefined : Math.max(totalOwed - 1, 1)}
+              min="1"
+              max={feesAmount - 1}
               step="1"
-              value={collectedAmount || ""}
-              onChange={(e) => setCollectedAmount(Number(e.target.value))}
+              value={partialPaidAmount || ""}
+              onChange={(e) => setPartialPaidAmount(Number(e.target.value))}
               className="sm:col-span-2"
             />
-          ) : null}
-
-          {/* ── Allocation preview: exactly where each rupee lands ── */}
-          {showCollected && collected > 0 ? (
-            <p className="rounded-[var(--radius-card)] border border-green-200 bg-green-50 px-3 py-2.5 text-[13px] font-bold text-green-800 sm:col-span-2">
-              Split: {formatCurrency(preview.arrearsApplied)} old pending ·{" "}
-              {formatCurrency(preview.cycleApplied)} new plan
-              {preview.advanceApplied > 0 ? <> · {formatCurrency(preview.advanceApplied)} extra</> : null}
-              {advanceAfter > 0 ? <> (credit after: {formatCurrency(advanceAfter)})</> : null}
-            </p>
-          ) : null}
-
-          {/* ── Payment method (only matters when money is collected now) ── */}
-          {paymentStatus !== "Pending" && (
+          )}
+          {paymentStatus !== "Pending" ? (
             <label className="grid gap-2 text-[14px] font-semibold lg:text-[15px] text-text-primary sm:col-span-2">
               Payment Method
-              <select
-                className="studio-input w-full px-3 py-2.5 lg:px-4 lg:py-3"
-                value={method}
-                onChange={(e) => setMethod(e.target.value as PaymentMethod)}
-              >
-                {paymentMethodOptions.map((option) => (
-                  <option key={option} value={option}>
-                    {option}
-                  </option>
-                ))}
+              <select className="studio-input w-full px-3 py-2.5 lg:px-4 lg:py-3" value={paymentMethod} onChange={(event) => setPaymentMethod(event.target.value as PaymentMethod)}>
+                {paymentMethodOptions.map((option) => <option key={option}>{option}</option>)}
               </select>
+              <span className="text-[12px] font-medium text-text-muted">Confirm the cash or transfer outside GymOS first. The renewal receipt records your entry; it does not verify UPI or bank payments.</span>
             </label>
-          )}
-
-          {overlapsCurrentPlan && (
-            <label className="flex cursor-pointer items-start gap-2.5 rounded-[var(--radius-card)] border border-amber-200 bg-amber-50 px-3 py-2.5 text-[13px] font-bold text-amber-800 sm:col-span-2">
-              <input type="checkbox" className="mt-0.5 h-4 w-4 accent-brand-primary" checked={overlapAck} onChange={(event) => setOverlapAck(event.target.checked)} />
-              <span>Start date overlaps the current plan (ends {formatDisplayDate(member.membershipDue)}). Tick to confirm this is intentional.</span>
-            </label>
-          )}
-
-          {member.status === "Suspended" && (
-            <p className="rounded-[var(--radius-card)] border border-amber-200 bg-amber-50 px-3 py-2.5 text-[13px] font-bold text-amber-800 sm:col-span-2">
-              This member is Suspended — confirming will also unsuspend them.
-            </p>
-          )}
+          ) : null}
         </div>
 
-        {error ? <p className="text-[13px] font-semibold text-status-expired">{error}</p> : null}
+        {formError && <p role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm font-semibold text-red-800">{formError}</p>}
 
         <div className="mt-4 flex justify-end gap-3 border-t border-border-default pt-4">
           <Button variant="secondary" type="button" onClick={onClose} disabled={loading}>

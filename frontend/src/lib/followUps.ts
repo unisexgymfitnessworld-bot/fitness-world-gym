@@ -1,6 +1,6 @@
 import { differenceInCalendarDays, parseISO } from "date-fns";
-import { getCollectiblePendingAmount, isCollectible } from "./analytics";
-import { daysUntil, formatCurrency, getMemberActionDueDate } from "./utils";
+import { getMemberPendingAmount } from "./analytics";
+import { daysUntil, formatCurrency, formatDisplayDate, getDisplayMemberStatus, getMemberActionDueDate, isPlanLessThanOneMonth, todayISO } from "./utils";
 import type { AttendanceEntry, Member } from "../types";
 import type { MessageTemplateId } from "./messageTemplates";
 
@@ -17,96 +17,90 @@ export interface FollowUpItem {
   priority: number;
 }
 
-function lastVisitDate(memberId: string, attendance: AttendanceEntry[]): string | null {
-  return attendance
-    .filter((entry) => entry.memberId === memberId)
-    .map((entry) => entry.visitDate)
-    .sort((a, b) => b.localeCompare(a))[0] ?? null;
+type FollowUpDateMember = Pick<Member, "membershipStart" | "membershipDue" | "paymentStatus" | "planType" | "status">;
+
+export function getFollowUpDateLabel(kind: FollowUpKind, member: FollowUpDateMember): string {
+  if (kind === "payment" || kind === "partial") return "Balance follow-up";
+  return formatDisplayDate(getMemberActionDueDate(member));
 }
 
 export function buildTodayFollowUps(members: Member[], attendance: AttendanceEntry[], now = new Date()): FollowUpItem[] {
-  const items = members
-    .map((member): FollowUpItem | null => {
-      if (member.status === "Deleted") {
-        return null;
-      }
-      const dueDate = getMemberActionDueDate(member);
-      const dueInDays = daysUntil(dueDate);
-      const pendingAmount = getCollectiblePendingAmount(member, now);
+  const lastVisits = new Map<string, string>();
+  attendance.forEach((entry) => {
+    const latest = lastVisits.get(entry.memberId);
+    if (!latest || entry.visitDate > latest) lastVisits.set(entry.memberId, entry.visitDate);
+  });
+  const businessToday = parseISO(todayISO(now));
+  const items: FollowUpItem[] = [];
 
-      if (member.status === "Expired") {
-        if (!isCollectible(member, now)) return null;
-        return {
-          id: `${member.id}-expired`,
-          member,
-          kind: "expired",
-          title: "Plan ended",
-          detail: "Call and renew before they train again.",
-          badge: "Ended",
-          template: "expired-plan",
-          priority: 1,
-        };
-      }
+  members.forEach((member) => {
+    if (member.status === "Deleted") return;
 
-      if (member.paymentStatus === "Partially Paid" && pendingAmount > 0) {
-        return {
-          id: `${member.id}-partial`,
-          member,
-          kind: "partial",
-          title: "Half-paid fees",
-          detail: `Still to get ${formatCurrency(pendingAmount)}.`,
-          badge: "Collect",
-          template: "partial-payment",
-          priority: 2,
-        };
-      }
+    const displayStatus = getDisplayMemberStatus(member, now);
 
-      if (member.paymentStatus === "Pending" && pendingAmount > 0) {
-        return {
-          id: `${member.id}-payment`,
-          member,
-          kind: "payment",
-          title: "Fees not paid",
-          detail: `Collect ${formatCurrency(pendingAmount)}.`,
-          badge: "Fees",
-          template: "pending-payment",
-          priority: 3,
-        };
-      }
+    const dueDate = getMemberActionDueDate(member);
+    const dueInDays = daysUntil(dueDate, now);
+    const pendingAmount = getMemberPendingAmount(member);
+    const isShortTerm = isPlanLessThanOneMonth(member);
 
-      if (member.status === "Active" && dueInDays >= 0 && dueInDays <= 3) {
-        return {
-          id: `${member.id}-renewal`,
-          member,
-          kind: "renewal",
-          title: "Plan ending soon",
-          detail: dueInDays === 0 ? "Plan ends today — renew now." : `Plan ends in ${dueInDays} day${dueInDays === 1 ? "" : "s"}.`,
-          badge: dueInDays === 0 ? "Today" : `${dueInDays}d left`,
-          template: "renewal-due",
-          priority: 4,
-        };
-      }
+    // An expired member can still owe money. Keep both actions visible to the trainer.
+    if (displayStatus === "Expired") {
+      items.push({
+        id: `${member.id}-expired`,
+        member,
+        kind: "expired",
+        title: "Expired plan",
+        detail: "Check whether they’re renewing before their next visit.",
+        badge: "Expired",
+        template: "expired-plan",
+        priority: 1,
+      });
+    }
 
-      const lastVisit = lastVisitDate(member.id, attendance);
-      const inactiveDays = lastVisit
-        ? differenceInCalendarDays(now, parseISO(lastVisit))
-        : differenceInCalendarDays(now, parseISO(member.joinDate));
-      if (member.status === "Active" && inactiveDays >= 7) {
-        return {
+    if (pendingAmount > 0) {
+      const isBalanceFollowUp = member.paymentStatus !== "Pending";
+      items.push({
+        id: `${member.id}-balance`,
+        member,
+        kind: isBalanceFollowUp ? "partial" : "payment",
+        title: isBalanceFollowUp ? "Balance still due" : "Payment pending",
+        detail: `${formatCurrency(pendingAmount)} remains to collect.`,
+        badge: "Collect",
+        template: isBalanceFollowUp ? "partial-payment" : "pending-payment",
+        priority: 2,
+      });
+    }
+
+    if (displayStatus === "Active" && !isShortTerm && dueInDays >= 0 && dueInDays <= 3) {
+      items.push({
+        id: `${member.id}-renewal`,
+        member,
+        kind: "renewal",
+        title: "Renewal due soon",
+        detail: dueInDays === 0 ? "Renewal is due today." : `Renewal due in ${dueInDays} days.`,
+        badge: `${dueInDays}d`,
+        template: "renewal-due",
+        priority: 3,
+      });
+    }
+
+    if (displayStatus === "Active") {
+      const lastVisit = lastVisits.get(member.id) ?? member.membershipStart;
+      const inactiveDays = differenceInCalendarDays(businessToday, parseISO(lastVisit));
+      if (inactiveDays >= 7) {
+        items.push({
           id: `${member.id}-inactive`,
           member,
           kind: "inactive",
-          title: "Stopped coming",
-          detail: lastVisit ? `No visit for ${inactiveDays} days — call them.` : `Joined ${inactiveDays} days ago, never came — call them.`,
-          badge: "Not coming",
+          title: "No recent check-in",
+          detail: `${inactiveDays} days since their last visit.`,
+          badge: "Inactive",
           template: "inactive-member",
-          priority: 5,
-        };
+          priority: 4,
+        });
       }
-
-      return null;
-    })
-    .filter((item): item is FollowUpItem => item !== null);
+    }
+  });
 
   return items.sort((a, b) => a.priority - b.priority || a.member.regNo.localeCompare(b.member.regNo));
 }

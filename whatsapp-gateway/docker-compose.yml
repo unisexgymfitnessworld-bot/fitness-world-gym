@@ -1,0 +1,46 @@
+services:
+  whatsapp-gateway:
+    build: .
+    container_name: fitness-world-whatsapp-gateway
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 15s
+    ports:
+      - "${HOST_PORT:-8000}:8000"
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      PORT: "8000"
+      AUTH_DB_PATH: /data/auth.sqlite
+      DELIVERY_DB_PATH: /data/auth.sqlite
+      AUTH_BACKUP_DIR: /data/backups
+      LEGACY_AUTH_DIR: /app/auth_info
+    volumes:
+      # Keep the former multi-file store mounted for one-time automatic migration.
+      - whatsapp_auth_legacy:/app/auth_info
+      # Keep this host directory persistent across restarts and deploys.
+      - ${WHATSAPP_DATA_DIR:-./data}:/data
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:8000/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+volumes:
+  whatsapp_auth_legacy:

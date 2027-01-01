@@ -1,19 +1,26 @@
 import { useMemo, useState } from "react";
-import { AlertTriangle, Calendar, CheckCircle2, Coins, Download, FileSpreadsheet, FileText, TrendingUp, Users, Trash2, type LucideIcon } from "lucide-react";
+import { AlertTriangle, Calendar, CheckCircle2, Coins, Download, FileSpreadsheet, FileText, RefreshCw, TrendingUp, Users, Trash2, type LucideIcon } from "lucide-react";
 import { Modal } from "../ui/Modal";
 import { Button } from "../ui/Button";
-import { isApiConfigured } from "../../lib/api";
-import { getMemberCollectedAmount, getTotalPendingAmount } from "../../lib/analytics";
-import { compareRegistrationNumbers, displayGoal, formatCurrency, formatDisplayDate, formatPhone, getDisplayStatus, getMemberActionDueDate, getMemberDueDatesForMonth, getMemberDueKind } from "../../lib/utils";
-import { csvCell, htmlEscape } from "../../lib/escape";
-import type { AttendanceEntry, Member, PaymentReceipt, RenewalHistoryEntry } from "../../types";
+import { getMemberPendingAmount } from "../../lib/analytics";
+import { useAppStore } from "../../store/useAppStore";
+import { csvCell, downloadBlob } from "../../lib/csv";
+import { compareRegistrationNumbers, formatCurrency, formatDisplayDate, formatPhone, getMemberActionDueDate, getMemberDueDatesForMonth, getMemberDueKind, isPlanLessThanOneMonth, todayISO } from "../../lib/utils";
+import type { AttendanceEntry, Member, MemberInput, PaymentReceipt, PaymentReceiptInput, RenewalHistoryEntry } from "../../types";
+import { MemberImport } from "./MemberImport";
 
 interface ReportExportModalProps {
   open: boolean;
+  initialSection?: "reports" | "import";
   members: Member[];
   attendance?: AttendanceEntry[];
   paymentReceipts?: PaymentReceipt[];
   renewalHistory?: RenewalHistoryEntry[];
+  loadingData?: boolean;
+  dataError?: string | null;
+  onRetryData?: () => void;
+  onImportMember?: (input: MemberInput, requestId: string) => Promise<Member>;
+  onImportPayment?: (memberId: string, input: PaymentReceiptInput) => Promise<unknown>;
   onClose: () => void;
 }
 
@@ -73,8 +80,8 @@ const typeDetails = {
     period: "month",
   },
   renewals: {
-    title: "Renewals Started",
-    desc: "Existing members whose renewed plan started in the selected month.",
+    title: "Renewals Recorded",
+    desc: "Membership renewals recorded by the trainer during the selected month.",
     icon: TrendingUp,
     period: "month",
   },
@@ -89,37 +96,40 @@ const typeDetails = {
 const reportTypeOrder = ["all", "payments", "dues", "expired", "active", "registrations", "renewals", "deleted"] as const satisfies readonly ReportType[];
 
 function monthMatches(date: string, selectedMonth: number, selectedYear: number): boolean {
-  const prefix = `${selectedYear}-${String(selectedMonth + 1).padStart(2, "0")}`;
-  return date.slice(0, 7) === prefix;
+  const dateParts = /^(\d{4})-(\d{2})-\d{2}$/.exec(date.slice(0, 10));
+  if (!dateParts) return false;
+  const year = Number(dateParts[1]);
+  const month = Number(dateParts[2]);
+  return Number.isInteger(year) && month >= 1 && month <= 12 && year === selectedYear && month - 1 === selectedMonth;
 }
 
-const demoPrefix = isApiConfigured ? "" : "DEMO_";
+function htmlEscape(value: unknown): string {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#039;");
+}
 
 function reportFileName(reportType: ReportType, selectedYear: number, selectedMonth: number, period: ReportPeriod, extension: "csv" | "pdf", trainingType: string): string {
   const formattedMonth = String(selectedMonth + 1).padStart(2, "0");
   const datePart = period === "month" ? `${selectedYear}_${formattedMonth}` : "all_time";
   const trainingPart = trainingType === "All" ? "" : `_${trainingType.toLowerCase()}`;
-  return `${demoPrefix}GymOS_Report_${reportType}${trainingPart}_${datePart}.${extension}`;
+  return `GymOS_Report_${reportType}${trainingPart}_${datePart}.${extension}`;
 }
 
 function backupFileName(): string {
-  return `${demoPrefix}GymOS_Backup_${new Date().toISOString().slice(0, 10)}.json`;
+  return `GymOS_Backup_${todayISO()}.json`;
 }
 
-function downloadBlob(content: string, type: string, fileName: string): void {
-  const blob = new Blob([content], { type });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = fileName;
-  link.style.visibility = "hidden";
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  URL.revokeObjectURL(url);
-}
-
-function memberMatchesReport(member: Member, reportType: ReportType, selectedMonth: number, selectedYear: number, renewalHistory: RenewalHistoryEntry[] = []): boolean {
+function memberMatchesReport(
+  member: Member,
+  reportType: ReportType,
+  selectedMonth: number,
+  selectedYear: number,
+  renewalHistory: RenewalHistoryEntry[],
+): boolean {
   if (member.status === "Deleted" && reportType !== "deleted") {
     return false;
   }
@@ -127,15 +137,15 @@ function memberMatchesReport(member: Member, reportType: ReportType, selectedMon
     case "all":
       return true;
     case "payments":
-      return getTotalPendingAmount(member) > 0;
+      return getMemberPendingAmount(member) > 0;
     case "expired":
-      return getDisplayStatus(member) === "Expired";
+      return member.status === "Expired";
     case "active":
-      return getDisplayStatus(member) === "Active";
+      return member.status === "Active";
     case "registrations":
       return monthMatches(member.joinDate, selectedMonth, selectedYear);
     case "renewals":
-      return renewalHistory.some((entry) => entry.memberId === member.id && monthMatches(entry.newStartDate, selectedMonth, selectedYear));
+      return renewalHistory.some((entry) => entry.memberId === member.id && monthMatches(entry.renewedOn, selectedMonth, selectedYear));
     case "dues":
       return getMemberDueDatesForMonth(member, selectedYear, selectedMonth).length > 0;
     case "deleted":
@@ -143,13 +153,12 @@ function memberMatchesReport(member: Member, reportType: ReportType, selectedMon
   }
 }
 
-export function ReportExportModal({ open, members, attendance = [], paymentReceipts = [], renewalHistory = [], onClose }: ReportExportModalProps) {
-  const currentYear = new Date().getFullYear();
+export function ReportExportModal({ open, initialSection = "reports", members, attendance = [], paymentReceipts = [], renewalHistory = [], loadingData = false, dataError = null, onRetryData, onImportMember, onImportPayment, onClose }: ReportExportModalProps) {
+  const currentYear = Number(todayISO().slice(0, 4));
   const years = Array.from({ length: 4 }, (_, i) => currentYear - i);
 
-  const [selectedMonth, setSelectedMonth] = useState(new Date().getMonth());
+  const [selectedMonth, setSelectedMonth] = useState(Number(todayISO().slice(5, 7)) - 1);
   const [selectedYear, setSelectedYear] = useState(new Date().getFullYear());
-  const [exportError, setExportError] = useState<string | null>(null);
   const [selectedTrainingType, setSelectedTrainingType] = useState<"All" | "General" | "Personal" | "Couple">("All");
   const [reportType, setReportType] = useState<ReportType>("payments");
   const selectedDetails = typeDetails[reportType];
@@ -189,19 +198,30 @@ export function ReportExportModal({ open, members, attendance = [], paymentRecei
     );
   }, [members, selectedMonth, selectedYear, selectedTrainingType, renewalHistory]);
 
+  const receiptTotalsByMember = useMemo(() => {
+    const includedMemberIds = new Set(filteredMembers.map((member) => member.id));
+    const totals = new Map<string, number>();
+    for (const receipt of paymentReceipts) {
+      if (!includedMemberIds.has(receipt.memberId)) continue;
+      if (selectedDetails.period === "month" && !monthMatches(receipt.paidOn, selectedMonth, selectedYear)) continue;
+      totals.set(receipt.memberId, (totals.get(receipt.memberId) ?? 0) + receipt.amount);
+    }
+    return totals;
+  }, [filteredMembers, paymentReceipts, selectedDetails.period, selectedMonth, selectedYear]);
+
+  function collectedForMember(memberId: string): number {
+    return receiptTotalsByMember.get(memberId) ?? 0;
+  }
+
   const reportSummary = useMemo(() => {
-    return filteredMembers.reduce(
-      (summary, member) => ({
-        expected: summary.expected + member.feesAmount,
-        collected: summary.collected + getMemberCollectedAmount(member),
-        pending: summary.pending + getTotalPendingAmount(member),
-      }),
-      { expected: 0, collected: 0, pending: 0 },
-    );
-  }, [filteredMembers]);
+    const expected = filteredMembers.reduce((total, member) => total + member.feesAmount, 0);
+    const pending = filteredMembers.reduce((total, member) => total + getMemberPendingAmount(member), 0);
+    const collected = [...receiptTotalsByMember.values()].reduce((total, amount) => total + amount, 0);
+    return { expected, collected, pending };
+  }, [filteredMembers, receiptTotalsByMember]);
 
   const actionSummary = useMemo(() => {
-    const paymentFollowUps = filteredMembers.filter((member) => getTotalPendingAmount(member) > 0).length;
+    const paymentFollowUps = filteredMembers.filter((member) => getMemberPendingAmount(member) > 0).length;
     const renewalCalls = filteredMembers.filter((member) => member.status === "Expired" || getMemberDueDatesForMonth(member, selectedYear, selectedMonth).length > 0).length;
     return { paymentFollowUps, renewalCalls };
   }, [filteredMembers, selectedMonth, selectedYear]);
@@ -228,8 +248,8 @@ export function ReportExportModal({ open, members, attendance = [], paymentRecei
       "Plan Renewal Date",
       "Plan Date Type",
       "Fees Amount",
-      "Collected Amount",
-      "Pending Amount",
+      selectedDetails.period === "month" ? "Receipts Collected in Report Month" : "Receipts Collected All Time",
+      "Current Open Balance",
       "Payment Status",
       "Status",
       "Training Type",
@@ -240,7 +260,7 @@ export function ReportExportModal({ open, members, attendance = [], paymentRecei
       "Updated At",
     ];
 
-    const csvRows = [headers.join(",")];
+    const csvRows = [headers.map(csvCell).join(",")];
 
     for (const member of filteredMembers) {
       const values = [
@@ -259,31 +279,32 @@ export function ReportExportModal({ open, members, attendance = [], paymentRecei
         member.specialInstruction ?? "",
         member.planType,
         member.membershipStart,
-        getMemberActionDueDate(member),
-        getMemberDueKind(member),
+        // Keep the stored membership date in CSV so a sheet can be imported again without losing it.
+        member.membershipDue,
+        isPlanLessThanOneMonth(member) ? "N/A" : getMemberDueKind(member),
         member.feesAmount,
-        getMemberCollectedAmount(member),
-        getTotalPendingAmount(member),
+        collectedForMember(member.id),
+        getMemberPendingAmount(member),
         member.paymentStatus,
         member.status,
         member.trainingType || "General",
         member.address || "",
         member.partialPaidAmount ?? 0,
-        member.balanceAmount ?? 0,
+        getMemberPendingAmount(member),
         member.createdAt,
         member.updatedAt,
       ];
       csvRows.push(values.map(csvCell).join(","));
     }
 
-    downloadBlob(csvRows.join("\n"), "text/csv;charset=utf-8;", reportFileName(reportType, selectedYear, selectedMonth, selectedDetails.period, "csv", selectedTrainingType));
+    downloadBlob(csvRows.join("\r\n"), "text/csv;charset=utf-8;", reportFileName(reportType, selectedYear, selectedMonth, selectedDetails.period, "csv", selectedTrainingType));
   }
 
   function handleBackupExport(): void {
     const backup = {
       app: "Fitness World GymOS",
       generatedAt: new Date().toISOString(),
-      note: `${isApiConfigured ? "" : "DEMO sample data — "}Full trainer workspace backup for business data safety.`,
+      note: "Full trainer workspace backup for business data safety.",
       counts: {
         members: members.length,
         attendance: attendance.length,
@@ -311,15 +332,19 @@ export function ReportExportModal({ open, members, attendance = [], paymentRecei
               <span>${htmlEscape(member.trainingType)} Training</span>
             </td>
             <td>${htmlEscape(formatPhone(member.phone))}</td>
-            <td>${htmlEscape(displayGoal(member))}</td>
+            <td>${htmlEscape(member.goal)}</td>
             <td>${htmlEscape(member.planType)}</td>
             <td>
-              <strong>${htmlEscape(formatDisplayDate(getMemberActionDueDate(member)))}</strong>
-              <span>${htmlEscape(getMemberDueKind(member))}</span>
+              ${isPlanLessThanOneMonth(member) ? `
+                <strong>N/A</strong>
+              ` : `
+                <strong>${htmlEscape(formatDisplayDate(getMemberActionDueDate(member)))}</strong>
+                <span>${htmlEscape(getMemberDueKind(member))}</span>
+              `}
             </td>
             <td>${htmlEscape(member.paymentStatus)}</td>
-            <td class="currency">${htmlEscape(formatCurrency(getMemberCollectedAmount(member)))}</td>
-            <td class="currency">${htmlEscape(formatCurrency(getTotalPendingAmount(member)))}</td>
+            <td class="currency">${htmlEscape(formatCurrency(collectedForMember(member.id)))}</td>
+            <td class="currency">${htmlEscape(formatCurrency(getMemberPendingAmount(member)))}</td>
             <td>${htmlEscape(member.status)}</td>
           </tr>
         `,
@@ -493,9 +518,9 @@ export function ReportExportModal({ open, members, attendance = [], paymentRecei
 
             <section class="summary">
               <div class="card"><span>Records</span><strong>${filteredMembers.length}</strong></div>
-              <div class="card"><span>Expected</span><strong>${htmlEscape(formatCurrency(reportSummary.expected))}</strong></div>
-              <div class="card"><span>Collected</span><strong>${htmlEscape(formatCurrency(reportSummary.collected))}</strong></div>
-              <div class="card"><span>Pending</span><strong>${htmlEscape(formatCurrency(reportSummary.pending))}</strong></div>
+              <div class="card"><span>Current plan fees</span><strong>${htmlEscape(formatCurrency(reportSummary.expected))}</strong></div>
+              <div class="card"><span>Receipts ${selectedDetails.period === "month" ? "in month" : "all time"}</span><strong>${htmlEscape(formatCurrency(reportSummary.collected))}</strong></div>
+              <div class="card"><span>Current open balance</span><strong>${htmlEscape(formatCurrency(reportSummary.pending))}</strong></div>
             </section>
 
             <table>
@@ -520,8 +545,8 @@ export function ReportExportModal({ open, members, attendance = [], paymentRecei
                   <th>Plan</th>
                   <th>Renewal Date</th>
                   <th>Payment</th>
-                  <th>Collected</th>
-                  <th>Pending</th>
+                  <th>Receipts</th>
+                  <th>Open Balance</th>
                   <th>Status</th>
                 </tr>
               </thead>
@@ -534,10 +559,13 @@ export function ReportExportModal({ open, members, attendance = [], paymentRecei
 
     const printWindow = window.open("", "_blank");
     if (!printWindow) {
-      setExportError("Popup blocked — allow popups to open the PDF.");
+      useAppStore.getState().pushToast({
+        title: "Pop-up blocked",
+        message: "Allow pop-ups for GymOS to generate the printable PDF report.",
+        tone: "error",
+      });
       return;
     }
-    setExportError(null);
     printWindow.document.write(reportHtml);
     printWindow.document.close();
     printWindow.focus();
@@ -545,16 +573,34 @@ export function ReportExportModal({ open, members, attendance = [], paymentRecei
   }
 
   return (
-    <Modal open={open} title="Export Trainer Reports" onClose={onClose} disableBackdropClose>
+    <Modal open={open} title={initialSection === "import" ? "Import member sheet" : "Reports and member data"} onClose={onClose}>
+      {initialSection === "import" && onImportMember ? (
+        <MemberImport members={members} onImport={onImportMember} onImportPayment={onImportPayment} />
+      ) : (
       <div className="grid gap-4">
+        {loadingData ? (
+          <div role="status" className="flex items-center gap-3 rounded-[var(--radius-card)] border border-sky-200 bg-sky-50 px-4 py-3 text-[14px] font-semibold text-sky-900">
+            <RefreshCw size={17} className="shrink-0 animate-spin" />
+            Gathering attendance, payment and renewal history for complete reports…
+          </div>
+        ) : dataError ? (
+          <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-card)] border border-amber-200 bg-amber-50 px-4 py-3">
+            <span className="text-[14px] font-semibold text-amber-900">{dataError}</span>
+            {onRetryData ? (
+              <Button variant="secondary" type="button" onClick={onRetryData}>
+                <RefreshCw size={15} />
+                Try again
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
           <label className="grid gap-1.5 text-[13px] font-bold text-text-secondary">
             Month
             <select
               value={selectedMonth}
               onChange={(event) => setSelectedMonth(Number(event.target.value))}
-              disabled={selectedDetails.period === "all"}
-              className="studio-select h-12 w-full px-3 text-[15px] font-bold disabled:opacity-50"
+              className="studio-select h-12 w-full px-3 text-[15px] font-bold"
             >
               {months.map((month) => (
                 <option key={month.value} value={month.value}>
@@ -569,8 +615,7 @@ export function ReportExportModal({ open, members, attendance = [], paymentRecei
             <select
               value={selectedYear}
               onChange={(event) => setSelectedYear(Number(event.target.value))}
-              disabled={selectedDetails.period === "all"}
-              className="studio-select h-12 w-full px-3 text-[15px] font-bold disabled:opacity-50"
+              className="studio-select h-12 w-full px-3 text-[15px] font-bold"
             >
               {years.map((year) => (
                 <option key={year} value={year}>
@@ -584,7 +629,7 @@ export function ReportExportModal({ open, members, attendance = [], paymentRecei
             Training Type
             <select
               value={selectedTrainingType}
-              onChange={(event) => setSelectedTrainingType(event.target.value as "All" | "General" | "Personal" | "Couple")}
+              onChange={(event) => setSelectedTrainingType(event.target.value as any)}
               className="studio-select h-12 w-full px-3 text-[15px] font-bold"
             >
               <option value="All">All Types</option>
@@ -649,15 +694,15 @@ export function ReportExportModal({ open, members, attendance = [], paymentRecei
               <span className="mt-0.5 block text-[13px] font-black text-sky-700">{actionSummary.renewalCalls}</span>
             </div>
             <div>
-              <span className="block text-[10px] font-black uppercase tracking-wider text-text-muted">Expected</span>
+              <span className="block text-[10px] font-black uppercase tracking-wider text-text-muted">Current plan fees</span>
               <span className="mt-0.5 block text-[13px] font-black text-text-primary">{formatCurrency(reportSummary.expected)}</span>
             </div>
             <div>
-              <span className="block text-[10px] font-black uppercase tracking-wider text-text-muted">Collected</span>
+              <span className="block text-[10px] font-black uppercase tracking-wider text-text-muted">Receipts {selectedDetails.period === "month" ? "in month" : "all time"}</span>
               <span className="mt-0.5 block text-[13px] font-black text-status-active">{formatCurrency(reportSummary.collected)}</span>
             </div>
             <div>
-              <span className="block text-[10px] font-black uppercase tracking-wider text-text-muted">Pending</span>
+              <span className="block text-[10px] font-black uppercase tracking-wider text-text-muted">Current open balance</span>
               <span className="mt-0.5 block text-[13px] font-black text-status-due">{formatCurrency(reportSummary.pending)}</span>
             </div>
           </div>
@@ -673,15 +718,13 @@ export function ReportExportModal({ open, members, attendance = [], paymentRecei
               {members.length} members · {attendance.length} visits · {paymentReceipts.length} receipts · {renewalHistory.length} renewals
             </p>
           </div>
-          <Button variant="secondary" type="button" className="min-w-36 border-emerald-200 text-emerald-700" onClick={handleBackupExport}>
+          <Button variant="secondary" type="button" className="min-w-36 border-emerald-200 text-emerald-700" disabled={loadingData || Boolean(dataError)} onClick={handleBackupExport}>
             <Download size={16} />
-            Backup JSON
+            {loadingData ? "Preparing…" : "Backup JSON"}
           </Button>
         </div>
 
         <div className="sticky bottom-0 -mx-6 -mb-6 flex flex-wrap items-center justify-end gap-3 border-t border-border-default bg-brand-white/95 px-6 py-4 shadow-[0_-12px_30px_rgba(26,26,46,0.08)] backdrop-blur">
-          {exportError ? <p className="mr-auto text-[12px] font-bold text-status-expired">{exportError}</p> : null}
-          {filteredMembers.length === 0 && !exportError ? <p className="mr-auto text-[12px] font-bold text-text-muted">No records match — adjust filters</p> : null}
           <Button variant="secondary" type="button" className="min-w-28" onClick={onClose}>
             Cancel
           </Button>
@@ -689,7 +732,7 @@ export function ReportExportModal({ open, members, attendance = [], paymentRecei
             variant="secondary"
             type="button"
             className="min-w-36"
-            disabled={filteredMembers.length === 0}
+            disabled={loadingData || Boolean(dataError) || filteredMembers.length === 0}
             onClick={handlePdfExport}
           >
             <FileText size={16} />
@@ -698,7 +741,7 @@ export function ReportExportModal({ open, members, attendance = [], paymentRecei
           <Button
             type="button"
             className="min-w-36"
-            disabled={filteredMembers.length === 0}
+            disabled={loadingData || Boolean(dataError) || filteredMembers.length === 0}
             onClick={handleCsvExport}
           >
             <Download size={16} />
@@ -706,6 +749,7 @@ export function ReportExportModal({ open, members, attendance = [], paymentRecei
           </Button>
         </div>
       </div>
+      )}
     </Modal>
   );
 }

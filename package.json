@@ -4,12 +4,23 @@
   "version": "1.0.0",
   "type": "module",
   "workspaces": [
-    "frontend"
+    "frontend",
+    "backend",
+    "tools/gymos-mcp"
   ],
   "scripts": {
-    "dev": "npm run dev --workspace frontend",
-    "build": "npm run build --workspace frontend",
-    "typecheck": "npm run typecheck --workspace frontend"
+    "dev": "concurrently \"npm:dev --workspace frontend\" \"npm:dev --workspace backend\"",
+    "build": "npm run build --workspace frontend && npm run build --workspace backend",
+    "typecheck": "npm run typecheck --workspace frontend && npm run typecheck --workspace backend && npm run typecheck --workspace @fitness-world/gymos-mcp",
+    "test:unit": "npm run test:unit --workspace @fitness-world/frontend",
+    "test:e2e": "npm run test:e2e --workspace @fitness-world/frontend",
+    "test:worker": "node --test workers/gymos-api/test/*.test.js",
+    "test:contracts": "node --import tsx --test tests/api-contracts/*.test.ts",
+    "mcp": "npm run start --workspace @fitness-world/gymos-mcp",
+    "start": "npm run start --workspace backend"
+  },
+  "devDependencies": {
+    "concurrently": "9.2.5"
   },
   "engines": {
     "node": ">=20.19.6"

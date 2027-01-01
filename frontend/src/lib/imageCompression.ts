@@ -3,18 +3,8 @@
  * Resizes the image to a maximum dimension of 300px (width or height)
  * and exports it as a JPEG with 0.6 quality, resulting in a tiny Base64 string (~10-20KB).
  */
-const MAX_UPLOAD_BYTES = 12 * 1024 * 1024;
-
 export function compressImage(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
-    if (!file.type.startsWith("image/")) {
-      reject(new Error("Only image files can be used as photos."));
-      return;
-    }
-    if (file.size > MAX_UPLOAD_BYTES) {
-      reject(new Error("Photo must be smaller than 12 MB."));
-      return;
-    }
     const reader = new FileReader();
     reader.onload = (event) => {
       const img = new Image();

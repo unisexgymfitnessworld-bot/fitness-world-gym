@@ -5,13 +5,23 @@
   "compatibility_date": "2026-06-07",
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": true,
-  "kv_namespaces": [{ "binding": "RATE_LIMIT_KV", "id": "5ad3f4690a924a8b8824905c12a1cc5c" }],
+  "durable_objects": {
+    "bindings": [
+      { "name": "RATE_LIMITER", "class_name": "RateLimitDurableObject" }
+    ]
+  },
+  "exports": {
+    "RateLimitDurableObject": { "type": "durable-object", "storage": "sqlite" }
+  },
   "triggers": {
     "crons": [
       "30 18 * * *",
       "30 3 * * *",
       "*/10 * * * *"
     ]
+  },
+  "vars": {
+    "SUPABASE_URL": "https://anlkjdlixiwespogdozf.supabase.co"
   },
   "observability": {
     "enabled": true,

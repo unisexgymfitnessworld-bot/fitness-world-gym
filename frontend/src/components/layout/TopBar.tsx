@@ -1,61 +1,27 @@
-import { FileSpreadsheet, LogOut, Settings, Search, X, RefreshCw } from "lucide-react";
+import { FileSpreadsheet, LogOut, Settings, Search, X, RefreshCw, Plus } from "lucide-react";
 import { motion } from "motion/react";
 import { useMemo, useState, useEffect, useRef } from "react";
 import { FwMark } from "./FwMark";
+import { TrainerAvatar } from "./TrainerAvatar";
 import { Button } from "../ui/Button";
-import { ConfirmModal } from "../ui/ConfirmModal";
-import { useScrollLock } from "../../hooks/useScrollLock";
-import { displayMemberStatus, initials } from "../../lib/utils";
+import { getDisplayMemberStatus } from "../../lib/utils";
 import type { Trainer, Member } from "../../types";
 
 interface TopBarProps {
+  hideSettingsButton?: boolean;
   trainer: Trainer;
   onLogout: () => void;
   onSettings?: () => void;
   onReports?: () => void;
+  onAddMember?: () => void;
   members?: Member[];
   onSelectMember?: (memberId: string) => void;
-  tone?: "light" | "dark";
-  searchEnabled?: boolean;
 }
 
-export function TopBar({ trainer, onLogout, onSettings, onReports, members = [], onSelectMember, tone = "light", searchEnabled = true }: TopBarProps) {
-  const dark = tone === "dark";
+export function TopBar({ trainer, onLogout, onSettings, onReports, onAddMember, members = [], onSelectMember, hideSettingsButton = false }: TopBarProps) {
   const [searchQuery, setSearchQuery] = useState("");
   const [isOpen, setIsOpen] = useState(false);
   const [isMobileSearchOpen, setIsMobileSearchOpen] = useState(false);
-  const [confirmLogoutOpen, setConfirmLogoutOpen] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
-
-  async function handleRefreshApp(): Promise<void> {
-    if (refreshing) return;
-    setRefreshing(true);
-    try {
-      if (navigator.serviceWorker) {
-        try {
-          const regs = await navigator.serviceWorker.getRegistrations();
-          for (const r of regs) {
-            await r.unregister();
-          }
-        } catch (e) {
-          console.warn("Failed to unregister service worker:", e);
-        }
-      }
-      if (window.caches) {
-        try {
-          const keys = await caches.keys();
-          for (const k of keys) {
-            await caches.delete(k);
-          }
-        } catch (e) {
-          console.warn("Failed to delete cache keys:", e);
-        }
-      }
-    } finally {
-      window.location.reload();
-    }
-  }
-  useScrollLock(isMobileSearchOpen);
   const [selectedIndex, setSelectedIndex] = useState(-1);
   const containerRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -63,13 +29,20 @@ export function TopBar({ trainer, onLogout, onSettings, onReports, members = [],
 
   const searchResults = useMemo(() => {
     if (!searchQuery.trim()) return [];
-    const q = searchQuery.toLowerCase();
-    return members.filter(
-      (m) =>
-        m.name.toLowerCase().includes(q) ||
-        m.regNo.toLowerCase().includes(q) ||
-        m.phone.includes(q)
-    ).slice(0, 6);
+    const q = searchQuery.trim().toLowerCase().replace(/\s+/g, " ");
+    const compactQuery = q.replace(/[^a-z0-9]/g, "");
+    const queryDigits = q.replace(/\D/g, "");
+    const phoneQuery = queryDigits.length > 10 && queryDigits.startsWith("91") ? queryDigits.slice(-10) : queryDigits;
+    return members.filter((member) => {
+      if (member.status === "Deleted") return false;
+      const normalizedName = member.name.toLowerCase().replace(/[^a-z0-9]/g, "");
+      const normalizedRegNo = member.regNo.toLowerCase().replace(/[^a-z0-9]/g, "");
+      const normalizedPhone = member.phone.replace(/\D/g, "");
+      return member.name.toLowerCase().includes(q)
+        || Boolean(compactQuery && normalizedName.includes(compactQuery))
+        || Boolean(compactQuery && normalizedRegNo.includes(compactQuery))
+        || Boolean(phoneQuery && normalizedPhone.includes(phoneQuery));
+    }).slice(0, 6);
   }, [searchQuery, members]);
 
   const selectMember = (memberId: string) => {
@@ -83,6 +56,14 @@ export function TopBar({ trainer, onLogout, onSettings, onReports, members = [],
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "Escape") {
+      setIsOpen(false);
+      setIsMobileSearchOpen(false);
+      setSelectedIndex(-1);
+      inputRef.current?.blur();
+      mobileInputRef.current?.blur();
+      return;
+    }
     if (searchResults.length === 0) return;
 
     if (e.key === "ArrowDown") {
@@ -93,36 +74,37 @@ export function TopBar({ trainer, onLogout, onSettings, onReports, members = [],
       setSelectedIndex((prev) => (prev - 1 + searchResults.length) % searchResults.length);
     } else if (e.key === "Enter") {
       e.preventDefault();
-      if (selectedIndex >= 0 && selectedIndex < searchResults.length) {
-        const targetMember = searchResults[selectedIndex];
+      const resultIndex = selectedIndex >= 0 ? selectedIndex : 0;
+      if (resultIndex < searchResults.length) {
+        const targetMember = searchResults[resultIndex];
         if (targetMember) {
           selectMember(targetMember.id);
         }
       }
-    } else if (e.key === "Escape") {
-      setIsOpen(false);
-      setSelectedIndex(-1);
-      inputRef.current?.blur();
     }
   };
 
   // Keyboard shortcut to focus search input: '/' key
   useEffect(() => {
-    if (!searchEnabled) return;
     const handleGlobalKeyDown = (e: KeyboardEvent) => {
       const activeTag = document.activeElement?.tagName.toLowerCase();
       if (activeTag === "input" || activeTag === "textarea") return;
 
       if (e.key === "/") {
         e.preventDefault();
-        inputRef.current?.focus();
-        setIsOpen(true);
+        if (window.matchMedia("(max-width: 767px)").matches) {
+          setIsMobileSearchOpen(true);
+          window.setTimeout(() => mobileInputRef.current?.focus(), 50);
+        } else {
+          inputRef.current?.focus();
+          setIsOpen(true);
+        }
       }
     };
 
     window.addEventListener("keydown", handleGlobalKeyDown);
     return () => window.removeEventListener("keydown", handleGlobalKeyDown);
-  }, [searchEnabled]);
+  }, []);
 
   // Close dropdown on click outside
   useEffect(() => {
@@ -137,35 +119,30 @@ export function TopBar({ trainer, onLogout, onSettings, onReports, members = [],
   }, []);
 
   return (
-    <>
     <motion.header
-      className={
-        dark
-          ? "sticky top-0 z-30 border-b border-white/10 bg-[#0B0D1D]/95 text-white shadow-[0_8px_30px_rgba(0,0,0,0.35)] backdrop-blur-xl print:hidden"
-          : "gradient-border-top sticky top-0 z-30 border-b border-border-default bg-brand-white/92 text-text-primary shadow-[0_8px_30px_rgba(26,26,46,0.08)] backdrop-blur-xl print:hidden"
-      }
+      aria-label="Trainer navigation"
+      className="sticky top-0 z-30 border-b border-border-default bg-white/95 text-text-primary shadow-[0_2px_12px_rgba(26,26,46,0.06)] backdrop-blur-xl"
       initial={{ y: -80, opacity: 0 }}
       animate={{ y: 0, opacity: 1 }}
       transition={{ type: "spring", stiffness: 260, damping: 28, delay: 0.1 }}
     >
-      <div className="mx-auto flex min-h-16 max-w-[1500px] items-center justify-between gap-2 px-3 py-2.5 sm:gap-4 sm:px-4 lg:min-h-[72px] lg:px-8">
-        <div className="sm:hidden shrink-0">
-          <FwMark compact tone={dark ? "dark" : "light"} />
+      <div className="mx-auto flex min-h-16 max-w-[1500px] items-center justify-between gap-2 px-3 py-2 sm:gap-4 sm:px-4 sm:py-3 lg:min-h-20 lg:px-8 lg:py-4">
+        <div className="gym-topbar-brand shrink-0 sm:hidden">
+          <FwMark compact />
         </div>
-        <div className="hidden sm:block shrink-0">
-          <FwMark tone={dark ? "dark" : "light"} />
+        <div className="gym-topbar-brand hidden shrink-0 sm:block">
+          <FwMark />
         </div>
 
         {/* Desktop Quick Search Input */}
-        {searchEnabled && (
         <div ref={containerRef} className="relative flex-1 max-w-[280px] md:max-w-[340px] lg:max-w-[420px] hidden md:block mx-4">
           <div className="relative">
             <Search className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-text-muted" size={16} />
             <input
               ref={inputRef}
               type="text"
-              placeholder="Search member, phone, reg no..."
-              aria-label="Search members"
+              aria-label="Quick search"
+              placeholder="Quick search... (Press /)"
               value={searchQuery}
               onFocus={() => setIsOpen(true)}
               onChange={(e) => {
@@ -174,7 +151,7 @@ export function TopBar({ trainer, onLogout, onSettings, onReports, members = [],
                 setIsOpen(true);
               }}
               onKeyDown={handleKeyDown}
-              className="studio-input w-full py-2 pl-10 pr-10 text-[13px] font-semibold placeholder:text-text-muted"
+              className="studio-input w-full rounded-xl py-2 pl-10 pr-10 text-[13px] font-semibold transition-all duration-150"
             />
             {searchQuery ? (
               <button
@@ -182,13 +159,12 @@ export function TopBar({ trainer, onLogout, onSettings, onReports, members = [],
                   setSearchQuery("");
                   setSelectedIndex(-1);
                 }}
-                className="absolute right-1.5 top-1/2 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full text-text-muted hover:text-text-primary"
-                aria-label="Clear search"
+                className="absolute right-3 top-1/2 -translate-y-1/2 text-text-muted hover:text-text-primary"
               >
-                <X size={16} />
+                <X size={14} />
               </button>
             ) : (
-              <div className="absolute right-3.5 top-1/2 -translate-y-1/2 hidden [@media(pointer:fine)]:flex items-center justify-center h-5 w-5 rounded border border-border-default bg-surface-raised text-[10px] font-bold text-text-muted select-none">
+              <div className="absolute right-3.5 top-1/2 -translate-y-1/2 flex h-5 w-5 items-center justify-center rounded border border-border-default bg-white text-[10px] font-bold text-text-muted select-none">
                 /
               </div>
             )}
@@ -196,59 +172,59 @@ export function TopBar({ trainer, onLogout, onSettings, onReports, members = [],
 
           {/* Autocomplete Dropdown */}
           {isOpen && searchQuery.trim() && (
-            <div className="absolute top-full left-0 right-0 mt-2 z-50 bg-brand-white border border-border-default rounded-xl shadow-[0_20px_50px_rgba(26,26,46,0.14)] overflow-hidden p-1.5 max-h-[360px] overflow-y-auto scrollbar-soft">
+            <div role="listbox" aria-label="Member search results" className="absolute left-0 right-0 top-full z-50 mt-2 max-h-[360px] overflow-y-auto overflow-hidden rounded-xl border border-border-default bg-white p-1.5 shadow-[0_16px_36px_rgba(26,26,46,0.14)] scrollbar-hide">
               {searchResults.length > 0 ? (
                 searchResults.map((member, idx) => {
                   const isSelected = idx === selectedIndex;
+                  const status = getDisplayMemberStatus(member);
                   return (
                     <button
                       key={member.id}
                       onClick={() => selectMember(member.id)}
                       onMouseEnter={() => setSelectedIndex(idx)}
                       className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-left transition ${
-                        isSelected ? "bg-brand-primary-light/60 text-text-primary" : "text-text-primary hover:bg-surface-raised"
+                        isSelected ? "bg-brand-primary-light text-text-primary" : "text-text-secondary hover:bg-surface-raised"
                       }`}
                     >
                       <div className="flex items-center gap-2.5 min-w-0">
-                        <div className="h-8 w-8 shrink-0 overflow-hidden rounded-full border border-border-default bg-surface-raised flex items-center justify-center">
+                        <div className="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-full border border-border-default bg-surface-raised">
                           {member.avatar ? (
                             <img src={member.avatar} alt={member.name} className="h-full w-full object-cover" />
                           ) : (
-                            <span className="text-[11px] font-bold text-text-muted">{initials(member.name)}</span>
+                            <span className="text-[11px] font-bold text-text-secondary">{member.name.slice(0, 2).toUpperCase()}</span>
                           )}
                         </div>
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5">
                             <span className="font-mono text-[10px] font-bold text-brand-primary">{member.regNo}</span>
                             <span className={`inline-block h-1.5 w-1.5 rounded-full ${
-                              member.status === "Active" ? "bg-status-active" : "bg-status-expired"
+                              status === "Active" ? "bg-emerald-400" : status === "Scheduled" ? "bg-amber-400" : status === "Suspended" ? "bg-slate-400" : "bg-rose-400"
                             }`} />
                           </div>
-                          <div className="font-semibold text-[13px] truncate text-text-primary leading-tight mt-0.5">{member.name}</div>
+                          <div className="mt-0.5 truncate text-[13px] font-semibold leading-tight text-text-primary">{member.name}</div>
                         </div>
                       </div>
                       <div className="text-right shrink-0 pl-2">
                         <div className="text-[10px] font-bold text-text-secondary">{member.planType}</div>
-                        <div className="font-mono text-[10px] text-text-muted mt-0.5">{member.phone}</div>
+                        <div className="mt-0.5 font-mono text-[10px] text-text-muted">{member.phone}</div>
                       </div>
                     </button>
                   );
                 })
               ) : (
-                <div className="py-4 text-center text-text-muted text-[12px] font-semibold">No members found</div>
+                <div className="py-4 text-center text-[12px] font-semibold text-text-secondary">No matching members. Try a name, phone, or ID.</div>
               )}
             </div>
           )}
         </div>
-        )}
 
-        <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
+        <div className="flex min-w-0 items-center gap-1.5 sm:gap-3">
           {/* Mobile Search Button */}
-          {searchEnabled && members.length > 0 && (
+          {members.length > 0 && (
             <div className="md:hidden">
               <Button
                 variant="ghost"
-                className="!h-10 !w-10 !p-0 !text-text-primary hover:!bg-surface-raised"
+                className="!h-10 !w-10 !p-0 !text-text-secondary hover:!bg-surface-overlay hover:!text-text-primary"
                 onClick={() => {
                   setIsMobileSearchOpen(true);
                   setTimeout(() => mobileInputRef.current?.focus(), 50);
@@ -260,85 +236,95 @@ export function TopBar({ trainer, onLogout, onSettings, onReports, members = [],
             </div>
           )}
 
-          <div className="hidden text-right leading-tight md:block">
-            <p className={`max-w-[180px] truncate text-[15px] font-black ${dark ? "text-white" : "text-text-primary"}`}>{trainer.name}</p>
-            <p className={`max-w-[180px] truncate text-[12px] font-semibold ${dark ? "text-white/60" : "text-text-secondary"}`}>{trainer.email}</p>
-          </div>
-          <div className={`hidden h-10 w-10 shrink-0 overflow-hidden rounded-full border md:flex items-center justify-center ${dark ? "border-white/10 bg-white/10" : "border-border-default bg-brand-primary-light"}`}>
-            {trainer.avatar ? (
-              <img src={trainer.avatar} alt={trainer.name} className="h-full w-full object-cover" />
-            ) : (
-              <span className={`text-[14px] font-extrabold ${dark ? "text-white" : "text-brand-primary"}`}>{initials(trainer.name)}</span>
-            )}
-          </div>
-
-          <span className={`hidden h-8 w-px md:block ${dark ? "bg-white/10" : "bg-border-default"}`} aria-hidden="true" />
-
-          {onReports && (
+          {onSettings ? (
             <button
               type="button"
-              onClick={onReports}
-              title="Monthly Reports"
-              aria-label="Monthly Reports"
-              className={`focus-ring flex min-h-11 min-w-11 items-center justify-center gap-1.5 rounded-full border px-2.5 py-1 text-[13px] font-bold transition sm:px-3.5 ${dark ? "border-white/10 bg-white/5 text-white hover:border-white/25 hover:text-white" : "border-border-default bg-brand-white text-text-primary hover:border-brand-primary/40 hover:text-brand-primary"}`}
-            >
-              <FileSpreadsheet size={17} />
-              <span className="hidden md:inline">Reports</span>
-            </button>
-          )}
-          {onSettings && (
-            <button
-              type="button"
+              className="focus-ring group flex shrink-0 items-center gap-2 rounded-full px-1 py-1 text-right transition hover:bg-surface-raised sm:gap-3 sm:px-2"
+              aria-label="Open profile settings"
+              title="Open profile settings"
               onClick={onSettings}
-              title="Settings"
-              aria-label="Settings"
-              className={`focus-ring flex min-h-11 min-w-11 items-center justify-center gap-1.5 rounded-full border px-2.5 py-1 text-[13px] font-bold transition sm:px-3.5 ${dark ? "border-white/10 bg-white/5 text-white hover:border-white/25 hover:text-white" : "border-border-default bg-brand-white text-text-primary hover:border-brand-primary/40 hover:text-brand-primary"}`}
             >
-              <Settings size={17} />
-              <span className="hidden md:inline">Settings</span>
+              <span className="hidden leading-tight sm:block">
+                <span className="block text-[16px] font-bold group-hover:text-brand-primary">{trainer.name}</span>
+                <span className="block text-[12px] font-medium text-text-muted">{trainer.email}</span>
+              </span>
+              <span className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-full border border-border-default bg-brand-primary-light ring-1 ring-white shadow-sm sm:h-11 sm:w-11">
+                <TrainerAvatar trainer={trainer} className="h-full w-full object-cover" />
+              </span>
             </button>
+          ) : (
+            <>
+              <div className="hidden text-right sm:block leading-tight">
+                <p className="text-[16px] font-bold">{trainer.name}</p>
+                <p className="text-[12px] font-medium text-text-muted">{trainer.email}</p>
+              </div>
+              <div className="flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-full border border-border-default bg-brand-primary-light ring-1 ring-white shadow-sm">
+                <TrainerAvatar trainer={trainer} className="h-full w-full object-cover" />
+              </div>
+            </>
           )}
-          <button
-            type="button"
-            aria-label={refreshing ? "Refreshing app, please wait" : "Refresh App"}
+          {onAddMember && (
+            <Button
+              aria-label="Add member"
+              title="Add member"
+              className="!h-10 !min-h-10 !w-10 !p-0 sm:!h-11 sm:!min-h-11 sm:!w-auto sm:!px-3 lg:!px-4"
+              onClick={onAddMember}
+            >
+              <Plus size={18} />
+              <span className="hidden sm:inline lg:hidden">Add</span>
+              <span className="hidden lg:inline">Add member</span>
+            </Button>
+          )}
+          {onReports && (
+            <Button aria-label="Reports and member data" title="Reports and member data" variant="ghost" className="!h-10 !w-10 !p-0 !text-text-secondary hover:!bg-surface-overlay hover:!text-text-primary sm:!h-11 sm:!w-11" onClick={onReports}>
+              <FileSpreadsheet size={22} />
+            </Button>
+          )}
+          {onSettings && !hideSettingsButton && (
+            <Button aria-label="Settings" title="Settings" variant="ghost" className="!hidden !h-10 !w-10 !p-0 !text-text-secondary hover:!bg-surface-overlay hover:!text-text-primary sm:!inline-flex sm:!h-11 sm:!w-11" onClick={onSettings}>
+              <Settings size={22} />
+            </Button>
+          )}
+          <Button
+            aria-label="Refresh App"
             title="Refresh App"
-            disabled={refreshing}
-            className={`focus-ring group flex h-10 min-w-10 items-center justify-center gap-1.5 rounded-full border border-transparent px-2 text-[13px] font-bold transition disabled:opacity-60 ${dark ? "text-white/60 hover:border-white/10 hover:bg-white/10 hover:text-white" : "text-text-secondary hover:border-border-default hover:bg-surface-raised hover:text-text-primary"}`}
-            onClick={() => void handleRefreshApp()}
+            variant="ghost"
+            className="!hidden !h-10 !w-10 !p-0 !text-text-secondary hover:!bg-surface-overlay hover:!text-text-primary sm:!inline-flex sm:!h-11 sm:!w-11 group"
+            onClick={async () => {
+              if (navigator.serviceWorker) {
+                try {
+                  const regs = await navigator.serviceWorker.getRegistrations();
+                  for (const r of regs) {
+                    await r.unregister();
+                  }
+                } catch (e) {
+                  console.warn("Failed to unregister service worker:", e);
+                }
+              }
+              if (window.caches) {
+                try {
+                  const keys = await caches.keys();
+                  for (const k of keys) {
+                    await caches.delete(k);
+                  }
+                } catch (e) {
+                  console.warn("Failed to delete cache keys:", e);
+                }
+              }
+              window.location.reload();
+            }}
           >
-            <RefreshCw size={19} className={`transition-transform duration-500 ease-out ${refreshing ? "animate-spin" : "group-hover:rotate-180"}`} />
-            <span className="hidden md:inline">{refreshing ? "Refreshing..." : "Refresh"}</span>
-          </button>
-          <button
-            type="button"
-            aria-label="Logout"
-            title="Logout"
-            onClick={() => setConfirmLogoutOpen(true)}
-            className={`focus-ring flex h-10 min-w-10 items-center justify-center gap-1.5 rounded-full border border-transparent px-2 text-[13px] font-bold transition ${dark ? "text-white/60 hover:border-red-400/30 hover:bg-red-500/10 hover:text-red-300" : "text-text-secondary hover:border-red-200 hover:bg-red-50 hover:text-status-expired"}`}
-          >
-            <LogOut size={19} />
-            <span className="hidden md:inline">Logout</span>
-          </button>
+            <RefreshCw size={22} className="group-hover:rotate-180 transition-transform duration-500 ease-out" />
+          </Button>
+          <Button aria-label="Logout" title="Logout" variant="ghost" className="!h-10 !w-10 !p-0 !text-text-secondary hover:!bg-surface-overlay hover:!text-text-primary sm:!h-11 sm:!w-11" onClick={onLogout}>
+            <LogOut size={22} />
+          </Button>
         </div>
       </div>
 
-    </motion.header>
-
-      <ConfirmModal
-        open={confirmLogoutOpen}
-        title="Log out?"
-        message="You will be signed out of GymOS on this device."
-        confirmText="Log out"
-        onConfirm={() => {
-          setConfirmLogoutOpen(false);
-          onLogout();
-        }}
-        onClose={() => setConfirmLogoutOpen(false)}
-      />
-
       {/* Mobile Search Overlay Modal */}
       {isMobileSearchOpen && (
-        <div className="fixed inset-0 z-50 bg-surface-raised p-4 flex flex-col md:hidden">
+        <div className="fixed inset-0 z-50 flex flex-col bg-surface-base p-4 md:hidden">
           <div className="flex items-center gap-3">
             <div className="relative flex-1">
               <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-text-muted" size={18} />
@@ -346,14 +332,14 @@ export function TopBar({ trainer, onLogout, onSettings, onReports, members = [],
                 ref={mobileInputRef}
                 type="text"
                 placeholder="Search name, phone, or reg no..."
-                aria-label="Search members"
+                aria-label="Quick search"
                 value={searchQuery}
                 onChange={(e) => {
                   setSearchQuery(e.target.value);
                   setSelectedIndex(-1);
                 }}
                 onKeyDown={handleKeyDown}
-                className="studio-input w-full py-2.5 pl-10 pr-4 text-[15px] font-semibold placeholder:text-text-muted"
+                className="studio-input w-full rounded-xl py-2.5 pl-10 pr-4 text-[15px] font-semibold"
               />
             </div>
             <button
@@ -362,59 +348,58 @@ export function TopBar({ trainer, onLogout, onSettings, onReports, members = [],
                 setSearchQuery("");
               }}
               className="p-2 text-text-secondary hover:text-text-primary"
-              aria-label="Close search"
             >
               <X size={24} />
             </button>
           </div>
 
-          <div className="modal-scroll mt-4 flex-1 overflow-y-auto space-y-2 pb-8">
+          <div className="mt-4 flex-1 overflow-y-auto space-y-2 pb-8">
             {searchResults.length > 0 ? (
               searchResults.map((member) => (
                 <button
                   key={member.id}
                   onClick={() => selectMember(member.id)}
-                  className="w-full flex items-center justify-between p-3.5 rounded-xl border border-border-default bg-brand-white transition text-left active:bg-surface-raised"
+                  className="flex w-full items-center justify-between rounded-xl border border-border-default bg-white p-3.5 text-left transition hover:bg-surface-raised active:bg-surface-overlay"
                 >
                   <div className="flex items-center gap-3 min-w-0">
-                    <div className="h-10 w-10 shrink-0 overflow-hidden rounded-full border border-border-default bg-surface-raised flex items-center justify-center">
+                    <div className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-full border border-border-default bg-surface-raised">
                       {member.avatar ? (
                         <img src={member.avatar} alt={member.name} className="h-full w-full object-cover" />
                       ) : (
-                        <span className="text-[13px] font-bold text-text-muted">{initials(member.name)}</span>
+                        <span className="text-[13px] font-bold text-text-secondary">{member.name.slice(0, 2).toUpperCase()}</span>
                       )}
                     </div>
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5">
                         <span className="font-mono text-[11px] font-bold text-brand-primary">{member.regNo}</span>
                         <span className={`inline-block h-1.5 w-1.5 rounded-full ${
-                          member.status === "Active" ? "bg-status-active" : "bg-status-expired"
+                          getDisplayMemberStatus(member) === "Active" ? "bg-emerald-400" : getDisplayMemberStatus(member) === "Scheduled" ? "bg-amber-400" : getDisplayMemberStatus(member) === "Suspended" ? "bg-slate-400" : "bg-rose-400"
                         }`} />
                       </div>
-                      <div className="font-semibold text-text-primary text-[15px] mt-0.5 truncate">{member.name}</div>
-                      <div className="text-[12px] text-text-secondary mt-0.5">{member.trainingType || "General"} · {member.planType}</div>
+                      <div className="mt-0.5 truncate text-[15px] font-semibold text-text-primary">{member.name}</div>
+                      <div className="mt-0.5 text-[12px] text-text-secondary">{member.trainingType || "General"} · {member.planType}</div>
                     </div>
                   </div>
                   <div className="text-right shrink-0 pl-2">
                     <span className={`inline-block rounded-full px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider ${
-                      member.status === "Active" ? "bg-green-50 text-status-active border border-green-200" : "bg-red-50 text-status-expired border border-red-200"
+                      getDisplayMemberStatus(member) === "Active" ? "bg-emerald-50 text-emerald-800 border border-emerald-200" : getDisplayMemberStatus(member) === "Scheduled" ? "bg-amber-50 text-amber-800 border border-amber-200" : getDisplayMemberStatus(member) === "Suspended" ? "bg-slate-100 text-slate-700 border border-slate-200" : "bg-rose-50 text-rose-800 border border-rose-200"
                     }`}>
-                      {displayMemberStatus(member.status)}
+                      {getDisplayMemberStatus(member)}
                     </span>
-                    <div className="font-mono text-[11px] text-text-muted mt-1">{member.phone}</div>
+                    <div className="mt-1 font-mono text-[11px] text-text-muted">{member.phone}</div>
                   </div>
                 </button>
               ))
             ) : searchQuery.trim() ? (
-              <div className="text-center py-8 text-text-secondary text-[14px]">No matching members found</div>
+              <div className="py-8 text-center text-[14px] text-text-secondary">No matching members. Try another name, phone, or ID.</div>
             ) : (
-              <div className="text-center py-8 text-text-muted text-[13px] font-medium leading-relaxed">
-                Type name, phone number, or registration ID <br /> to find and view member profile.
+              <div className="py-8 text-center text-[13px] font-medium leading-relaxed text-text-secondary">
+                Search by name, phone number, or registration ID <br /> to open a member profile.
               </div>
             )}
           </div>
         </div>
       )}
-    </>
+    </motion.header>
   );
 }

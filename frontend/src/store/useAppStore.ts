@@ -7,14 +7,13 @@ interface AppState {
   selectedMemberId: string | null;
   editingMemberId: string | null;
   smsMemberId: string | null;
-  toasts: ToastMessage[];
+  toast: ToastMessage | null;
   setTrainer: (trainer: Trainer | null) => void;
   setFilter: <K extends keyof MemberFilters>(key: K, value: MemberFilters[K]) => void;
   setSelectedMemberId: (memberId: string | null) => void;
   setEditingMemberId: (memberId: string | null) => void;
   setSmsMemberId: (memberId: string | null) => void;
   pushToast: (message: Omit<ToastMessage, "id">) => void;
-  dismissToast: (id: string) => void;
   clearToast: () => void;
 }
 
@@ -33,7 +32,7 @@ export const useAppStore = create<AppState>((set) => ({
   selectedMemberId: null,
   editingMemberId: null,
   smsMemberId: null,
-  toasts: [],
+  toast: null,
   setTrainer: (trainer) => set({ trainer }),
   setFilter: (key, value) =>
     set((state) => ({
@@ -46,9 +45,11 @@ export const useAppStore = create<AppState>((set) => ({
   setEditingMemberId: (memberId) => set({ editingMemberId: memberId }),
   setSmsMemberId: (memberId) => set({ smsMemberId: memberId }),
   pushToast: (message) =>
-    set((state) => ({
-      toasts: [...state.toasts, { ...message, id: crypto.randomUUID() }].slice(-3),
-    })),
-  dismissToast: (id) => set((state) => ({ toasts: state.toasts.filter((toast) => toast.id !== id) })),
-  clearToast: () => set({ toasts: [] }),
+    set({
+      toast: {
+        ...message,
+        id: crypto.randomUUID(),
+      },
+    }),
+  clearToast: () => set({ toast: null }),
 }));

@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily encrypted Fitness World WhatsApp session backup
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+Unit=fitness-world-whatsapp-backup.service
+
+[Install]
+WantedBy=timers.target

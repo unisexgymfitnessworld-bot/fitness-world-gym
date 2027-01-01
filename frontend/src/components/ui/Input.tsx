@@ -30,8 +30,10 @@ export function Input({ label, id, className, error, labelClassName, variant = "
         <input
           id={inputId}
           type={inputType}
+          aria-invalid={error ? true : undefined}
+          aria-describedby={error ? `${inputId}-error` : undefined}
           className={cn(
-            "w-full px-4 py-3 text-[16px] font-normal rounded-[var(--radius-card)] transition-all duration-200 outline-none pr-10",
+            "w-full px-4 py-3 text-[15px] font-normal rounded-[var(--radius-card)] transition-all duration-200 outline-none pr-12",
             variant === "light"
               ? "studio-input text-text-primary placeholder:text-text-muted"
               : "border border-white/10 bg-white/5 text-white placeholder:text-white/30 focus:border-brand-primary focus:bg-white/10 focus:ring-2 focus:ring-brand-primary/20",
@@ -45,7 +47,7 @@ export function Input({ label, id, className, error, labelClassName, variant = "
           <button
             type="button"
             className={cn(
-              "absolute right-3 top-1/2 -translate-y-1/2 flex items-center justify-center p-1 rounded-full text-text-muted hover:text-text-primary hover:bg-black/5 dark:hover:bg-white/5 transition-colors focus:outline-none",
+              "focus-ring absolute right-1 top-1/2 -translate-y-1/2 flex h-11 w-11 items-center justify-center rounded-full text-text-muted transition-colors hover:bg-black/5 hover:text-text-primary",
               variant === "light" ? "text-text-muted hover:text-text-primary" : "text-white/60 hover:text-white"
             )}
             onClick={(e) => {
@@ -58,7 +60,7 @@ export function Input({ label, id, className, error, labelClassName, variant = "
           </button>
         )}
       </div>
-      {error ? <span className="text-[13px] font-medium text-status-expired">{error}</span> : null}
+      {error ? <span id={`${inputId}-error`} role="alert" className="text-[13px] font-medium text-status-expired">{error}</span> : null}
     </label>
   );
 }
