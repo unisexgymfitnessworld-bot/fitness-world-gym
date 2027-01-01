@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { FileUp } from "lucide-react";
 import { api } from "../../lib/api";
 import { Button } from "../ui/Button";
 
@@ -11,6 +12,7 @@ export function GymDataControls() {
   const [backup, setBackup] = useState<Record<string, unknown> | null>(null);
   const [restoreText, setRestoreText] = useState("");
   const [restoreNotice, setRestoreNotice] = useState("");
+  const [filename, setFilename] = useState("");
   async function exportData() {
     setBusy(true); setError(""); setDigest(""); setSaved(false);
     try {
@@ -29,6 +31,7 @@ export function GymDataControls() {
   }
   async function readBackup(file?: File) {
     setBackup(null); setRestoreText(""); setRestoreNotice(""); setError("");
+    setFilename(file?.name ?? "");
     if (!file) return;
     try {
       if (file.size > 5_000_000) throw new Error("Backup must be smaller than 5 MB.");
@@ -44,7 +47,7 @@ export function GymDataControls() {
     try {
       const counts = await api.restoreGymData(backup, restoreText);
       setRestoreNotice(`Restored ${counts.members ?? 0} members and ${counts.payment_receipts ?? 0} receipts. Message queues were not replayed.`);
-      setBackup(null); setRestoreText("");
+      setBackup(null); setRestoreText(""); setFilename("");
     } catch (e) { setError(e instanceof Error ? e.message : "Restore failed. The workspace must be empty and the backup must belong to this gym."); }
     finally { setBusy(false); }
   }
@@ -62,9 +65,15 @@ export function GymDataControls() {
     <div className="grid gap-3 border-t border-red-200 pt-3">
       <h3 className="font-bold">Restore gym records</h3>
       <p className="text-sm text-text-secondary">Restore members, attendance, receipts, renewals and closure dates into an empty workspace from this gym’s JSON backup. Message queues and credentials are not restored.</p>
-      <label className="grid gap-1 text-sm font-semibold">Choose backup
-        <input type="file" accept=".json,application/json" disabled={busy} onChange={e => void readBackup(e.target.files?.[0])} className="min-w-0 text-sm" />
-      </label>
+      <div className="gym-backup-picker">
+        <FileUp size={23} aria-hidden="true" />
+        <div className="min-w-0">
+          <label htmlFor="gym-backup-file" className="block text-sm font-bold">Choose gym backup (.json)</label>
+          <p className="text-xs text-text-secondary">{filename || "Select a Fitness World backup from your device · up to 5 MB"}</p>
+        </div>
+        <input id="gym-backup-file" type="file" accept=".json,application/json" disabled={busy}
+          onChange={e => { const file = e.target.files?.[0]; e.target.value = ""; void readBackup(file); }} />
+      </div>
       {backup && <>
         <p className="text-sm">Ready to restore {(backup.members as unknown[]).length} member records.</p>
         <label className="grid gap-1 text-sm font-semibold">Type RESTORE GYM DATA

@@ -3,6 +3,7 @@ import { motion } from "motion/react";
 import { useMemo, useState, useEffect, useRef } from "react";
 import { FwMark } from "./FwMark";
 import { TrainerAvatar } from "./TrainerAvatar";
+import { refreshApp } from "../../lib/refreshApp";
 import { Button } from "../ui/Button";
 import { getDisplayMemberStatus } from "../../lib/utils";
 import type { Trainer, Member } from "../../types";
@@ -292,29 +293,7 @@ export function TopBar({ trainer, onLogout, onSettings, onReports, onAddMember, 
             title="Refresh App"
             variant="ghost"
             className="!hidden !h-10 !w-10 !p-0 !text-text-secondary hover:!bg-surface-overlay hover:!text-text-primary sm:!inline-flex sm:!h-11 sm:!w-11 group"
-            onClick={async () => {
-              if (navigator.serviceWorker) {
-                try {
-                  const regs = await navigator.serviceWorker.getRegistrations();
-                  for (const r of regs) {
-                    await r.unregister();
-                  }
-                } catch (e) {
-                  console.warn("Failed to unregister service worker:", e);
-                }
-              }
-              if (window.caches) {
-                try {
-                  const keys = await caches.keys();
-                  for (const k of keys) {
-                    await caches.delete(k);
-                  }
-                } catch (e) {
-                  console.warn("Failed to delete cache keys:", e);
-                }
-              }
-              window.location.reload();
-            }}
+            onClick={() => void refreshApp()}
           >
             <RefreshCw size={22} className="group-hover:rotate-180 transition-transform duration-500 ease-out" />
           </Button>

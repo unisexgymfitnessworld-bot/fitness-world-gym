@@ -153,16 +153,17 @@ export function SettingsModal({ open, trainer, onClose, initialTab = "profile" }
   const handleImageFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (file) {
+      e.target.value = "";
+      if (!file.type.startsWith("image/") || file.size > 10_000_000) {
+        pushToast({ title: "Choose an image", message: "Please select an image smaller than 10 MB.", tone: "error" });
+        return;
+      }
       try {
         const compressed = await compressImage(file);
         setAvatar(compressed);
       } catch (err) {
         console.error("Image compression failed:", err);
-        const reader = new FileReader();
-        reader.onloadend = () => {
-          setAvatar(reader.result as string);
-        };
-        reader.readAsDataURL(file);
+        pushToast({ title: "Couldn’t read photo", message: "Try a JPG or PNG image.", tone: "error" });
       }
     }
   };
@@ -581,6 +582,23 @@ export function SettingsModal({ open, trainer, onClose, initialTab = "profile" }
                   )}
                 </div>
               </div>
+
+              <fieldset className="grid gap-2">
+                <legend className="text-sm font-bold">Choose a profile picture</legend>
+                <p className="text-xs text-text-secondary">Pick an illustration or upload your own photo, then save your profile.</p>
+                <div className="flex flex-wrap gap-3">
+                  {[
+                    ...[1, 2, 3, 4].map((number) => ({ src: `/avatars/trainer-${number}.svg`, label: `Trainer illustration ${number}` })),
+                    { src: "/avatars/fitness-portrait.png", label: "Fitness portrait" },
+                  ].map(({ src, label }) => (
+                    <button key={src} type="button" aria-label={label} aria-pressed={avatar === src}
+                      className={`gym-avatar-choice ${avatar === src ? "is-selected" : ""}`}
+                      onClick={() => setAvatar(src)}>
+                      <img src={src} alt="" />
+                    </button>
+                  ))}
+                </div>
+              </fieldset>
 
               <div className="grid gap-3">
                 <Input

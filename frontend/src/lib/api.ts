@@ -24,19 +24,35 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 
   const headers = new Headers(init.headers);
   headers.set("Content-Type", "application/json");
-  const auth = await authHeader();
-  Object.entries(auth).forEach(([key, value]) => headers.set(key, value));
-
-  const response = await fetch(`${apiBaseUrl}${path}`, {
-    ...init,
-    headers,
+  const controller = new AbortController();
+  const onAbort = () => controller.abort(init.signal?.reason);
+  if (init.signal?.aborted) onAbort();
+  else init.signal?.addEventListener("abort", onAbort, { once: true });
+  const timeoutMs = path.startsWith("/trainer/data-") ? 60_000 : 20_000;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new Error("The connection took too long. Check your connection and refresh before retrying."));
+    }, timeoutMs);
   });
-  const payload = (await response.json()) as ApiEnvelope<T>;
-
-  if (!response.ok || !payload.success || payload.data === undefined) {
-    throw new Error(payload.error?.message ?? "Request failed");
+  const operation = async (): Promise<T> => {
+    const auth = await authHeader();
+    if (controller.signal.aborted) throw new Error("Request cancelled.");
+    Object.entries(auth).forEach(([key, value]) => headers.set(key, value));
+    const response = await fetch(`${apiBaseUrl}${path}`, { ...init, signal: controller.signal, headers });
+    const payload = (await response.json()) as ApiEnvelope<T>;
+    if (!response.ok || !payload.success || payload.data === undefined) {
+      throw new Error(payload.error?.message ?? "Request failed");
+    }
+    return payload.data;
+  };
+  try {
+    return await Promise.race([operation(), timeout]);
+  } finally {
+    clearTimeout(timer);
+    init.signal?.removeEventListener("abort", onAbort);
   }
-  return payload.data;
 }
 
 type TrainerWhatsAppFollowupSettings = {

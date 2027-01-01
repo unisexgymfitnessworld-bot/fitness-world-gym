@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { getMemberPendingAmount } from "../../lib/analytics";
 import { formatCurrency, getDisplayMemberStatus } from "../../lib/utils";
 import { MemberActivityTrend } from "./MemberActivityTrend";
@@ -11,7 +12,7 @@ interface DashboardVisualsProps {
 
 const statusColors = ["#b51248", "#dba177", "#4b967e", "#91838d"];
 
-export function DashboardVisuals({ members, attendance, collectedThisMonth }: DashboardVisualsProps) {
+export const DashboardVisuals = memo(function DashboardVisuals({ members, attendance, collectedThisMonth }: DashboardVisualsProps) {
   const current = members.filter((member) => member.status !== "Deleted");
   const statuses = ["Active", "Expired", "Scheduled", "Suspended"].map((label, index) => ({
     label,
@@ -73,4 +74,4 @@ export function DashboardVisuals({ members, attendance, collectedThisMonth }: Da
       <MemberActivityTrend members={members} attendance={attendance} />
     </section>
   );
-}
+});

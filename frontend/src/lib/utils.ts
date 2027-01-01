@@ -2,20 +2,26 @@ import { addDays, addMonths, differenceInCalendarDays, format, isAfter, isWithin
 import type { Member, MemberInput, MemberStatus, PlanType } from "../types";
 
 const GYM_TIME_ZONE = "Asia/Kolkata";
+const gymDateFormatter = new Intl.DateTimeFormat("en-CA", {
+  timeZone: GYM_TIME_ZONE, year: "numeric", month: "2-digit", day: "2-digit",
+});
+let cachedMinute: number | undefined;
+let cachedGymDate = "";
 
 export function cn(...classes: Array<string | false | null | undefined>): string {
   return classes.filter(Boolean).join(" ");
 }
 
 export function todayISO(now = new Date()): string {
-  const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: GYM_TIME_ZONE,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).formatToParts(now);
+  // The business date is constant within a minute in Asia/Kolkata. Reusing it
+  // avoids constructing an Intl formatter for every member on mobile.
+  const minute = Math.floor(now.getTime() / 60_000);
+  if (minute === cachedMinute) return cachedGymDate;
+  const parts = gymDateFormatter.formatToParts(now);
   const part = (type: "year" | "month" | "day") => parts.find((entry) => entry.type === type)?.value ?? "";
-  return `${part("year")}-${part("month")}-${part("day")}`;
+  cachedMinute = minute;
+  cachedGymDate = `${part("year")}-${part("month")}-${part("day")}`;
+  return cachedGymDate;
 }
 
 export function formatDisplayDate(value: string): string {

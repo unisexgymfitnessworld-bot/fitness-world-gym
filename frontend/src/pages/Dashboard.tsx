@@ -1,4 +1,4 @@
-import { BarChart3, CalendarClock, ChevronDown, ClipboardList, FileSpreadsheet, FileUp, IndianRupee, MessageSquare, RefreshCw, Settings2, TrendingUp, UsersRound, UserCheck, type LucideIcon } from "lucide-react";
+import { CalendarClock, ChevronDown, FileSpreadsheet, FileUp, FolderCog, IndianRupee, PanelLeftClose, PanelLeftOpen, RefreshCw, TrendingUp, UsersRound, UserCheck, type LucideIcon } from "lucide-react";
 import { motion } from "motion/react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { FilterBar } from "../components/filters/FilterBar";
@@ -11,12 +11,14 @@ import { PaymentClaimsQueue } from "../components/followups/PaymentClaimsQueue";
 import { ReminderDeliveryQueue } from "../components/followups/ReminderDeliveryQueue";
 import { Toast } from "../components/layout/Toast";
 import { TopBar } from "../components/layout/TopBar";
-import { GymMenuDrawer, useWhatsAppConnection, WhatsAppIndicator } from "../components/layout/GymMenuDrawer";
+import { GymMenuDrawer, GymNavigation, useWhatsAppConnection } from "../components/layout/GymMenuDrawer";
 import { MemberProfile } from "../components/members/MemberProfile";
 import { MemberSheet } from "../components/members/MemberSheet";
 import { MemberTable } from "../components/members/MemberTable";
 import { SmsModal } from "../components/sms/SmsModal";
 import { ConfirmModal } from "../components/ui/ConfirmModal";
+import { Modal } from "../components/ui/Modal";
+import { GymDataControls } from "../components/layout/GymDataControls";
 import { SettingsModal } from "../components/layout/SettingsModal";
 import { ReportExportModal } from "../components/layout/ReportExportModal";
 import { useAuth } from "../hooks/useAuth";
@@ -47,6 +49,8 @@ export function Dashboard() {
   const [confirmingSuspendId, setConfirmingSuspendId] = useState<string | null>(null);
   const [confirmingDeleteId, setConfirmingDeleteId] = useState<string | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [gymDataOpen, setGymDataOpen] = useState(false);
   const whatsappConnection = useWhatsAppConnection();
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<"profile" | "whatsapp" | "status">("profile");
@@ -715,20 +719,16 @@ export function Dashboard() {
 
   return (
     <>
-      <div className="gym-app-shell">
+      <div className={`gym-app-shell${sidebarCollapsed ? " sidebar-collapsed" : ""}`}>
         <aside className="gym-sidebar" aria-label="Gym sections">
-          <div className="gym-sidebar-brand"><span className="gym-sidebar-mark"><img src="/brand/fitness-world-logo-tight.png" alt="" /></span><span><strong>FITNESS WORLD</strong><small>TRAINER DESK</small></span></div>
-          <nav className="gym-sidebar-nav" aria-label="Dashboard sections">
-            <a className={deskPage === "overview" ? "gym-sidebar-active" : ""} href="#overview"><BarChart3 size={17} /> Overview</a>
-            <a className={deskPage === "gym-members" ? "gym-sidebar-active" : ""} href="#gym-members"><UsersRound size={17} /> Members</a>
-            <a className={deskPage === "gym-followups" ? "gym-sidebar-active" : ""} href="#gym-followups"><ClipboardList size={17} /> Follow-ups</a>
-            <a className={deskPage === "gym-insights" ? "gym-sidebar-active" : ""} href="#gym-insights"><TrendingUp size={17} /> Performance</a>
-            <a className={deskPage === "gym-messaging" ? "gym-sidebar-active" : ""} href="#gym-messaging"><MessageSquare size={17} /> Messaging</a>
-          </nav>
-          <div className="gym-sidebar-group">Connections</div>
-          <button type="button" className="gym-sidebar-settings gym-sidebar-connection" onClick={() => openSettings("whatsapp")}><MessageSquare size={17} className="text-green-700" /> WhatsApp <WhatsAppIndicator status={whatsappConnection} /></button>
-          <button type="button" className="gym-sidebar-settings gym-sidebar-connection" onClick={() => openSettings("status")}><Settings2 size={17} /> SMS &amp; status</button>
-          <button type="button" className="gym-sidebar-settings" onClick={() => openSettings()}><Settings2 size={17} /> Settings</button>
+          <div className="gym-sidebar-heading">
+            <div className="gym-sidebar-brand"><span className="gym-sidebar-mark"><img src="/brand/fitness-world-logo-tight.png" alt="" /></span><span className="gym-brand-text"><strong>FITNESS WORLD</strong><small>TRAINER DESK</small></span></div>
+            <button type="button" className="gym-sidebar-toggle" aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+              aria-expanded={!sidebarCollapsed} onClick={() => setSidebarCollapsed(!sidebarCollapsed)}>
+              {sidebarCollapsed ? <PanelLeftOpen size={19} /> : <PanelLeftClose size={19} />}
+            </button>
+          </div>
+          <GymNavigation page={deskPage} whatsapp={whatsappConnection} onSettings={openSettings} collapsed={sidebarCollapsed} />
           <div className="gym-sidebar-art" aria-hidden="true"><img src="/brand/trainer-real.png" alt="" /></div>
         </aside>
         <div className="gym-app-content">
@@ -763,6 +763,7 @@ export function Dashboard() {
                 {isApiConfigured && <button type="button" disabled={loading} onClick={() => { retryLoad(); refreshPaymentSummary(); }}><RefreshCw size={15} className={loading ? "animate-spin" : ""} /> {loading ? "Refreshing data…" : "Refresh data"}</button>}
                 <button type="button" onClick={() => handleOpenReports("import")}><FileUp size={15} /> Import member sheet</button>
                 <button type="button" onClick={() => handleOpenReports("reports")}><FileSpreadsheet size={15} /> Reports &amp; export</button>
+                {isApiConfigured && <button type="button" onClick={() => setGymDataOpen(true)}><FolderCog size={15} /> Manage gym data</button>}
               </div>
               {isApiConfigured && lastSyncedAt && !loadError && <p role="status" className="mt-2 text-xs text-text-secondary">Members and recent visits synced at {lastSyncedAt.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}.</p>}
             </div>
@@ -1058,6 +1059,7 @@ export function Dashboard() {
         }}
         onClose={() => setConfirmingDeleteId(null)}
       />
+      <Modal open={gymDataOpen} title="Manage gym data" onClose={() => setGymDataOpen(false)}><GymDataControls /></Modal>
       <SettingsModal open={isSettingsOpen} trainer={trainer} initialTab={settingsTab} onClose={handleCloseSettings} />
       <ReportExportModal
         open={isExportOpen}

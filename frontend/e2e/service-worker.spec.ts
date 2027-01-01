@@ -9,7 +9,7 @@ test("installed app keeps cached assets offline and never returns HTML for missi
   await page.reload();
   await expect.poll(() => page.evaluate(() => Boolean(navigator.serviceWorker.controller))).toBe(true);
   await page.evaluate(async () => {
-    const cache = await caches.open("fitness-world-gymos-v4");
+    const cache = await caches.open("fitness-world-gymos-v5");
     await cache.put("/assets/offline-test.js", new Response("window.offlineTest = true;", { headers: { "Content-Type": "application/javascript" } }));
     const other = await caches.open("another-application-cache");
     await other.put("/unrelated-data", new Response("preserve"));
