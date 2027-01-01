@@ -15,6 +15,7 @@ interface MembersState {
   loading: boolean;
   loadError: string | null;
   loadFailed: boolean;
+  lastSyncedAt: Date | null;
   retryLoad: () => void;
   loadMemberHistory: (memberId: string) => Promise<void>;
   loadMemberReceipts: (memberId: string, refresh?: boolean) => Promise<void>;
@@ -48,6 +49,7 @@ export function useMembers(): MembersState {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState<Date | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
   const loadedHistoryMemberIds = useRef(new Set<string>());
   const memberHistoryRequests = useRef(new Map<string, Promise<void>>());
@@ -75,6 +77,7 @@ export function useMembers(): MembersState {
                 ...latestAttendanceResult.value.filter((entry) => !loadedHistoryMemberIds.current.has(entry.memberId)),
               ]);
             }
+            if (latestAttendanceResult.status === "fulfilled") setLastSyncedAt(new Date());
             setLoadError(latestAttendanceResult.status === "rejected" ? "Recent check-in data could not be loaded. Refresh to try again." : null);
           }
         } catch (error) {
@@ -128,8 +131,13 @@ export function useMembers(): MembersState {
           ...attendanceResult.value.filter((entry) => !loadedHistoryMemberIds.current.has(entry.memberId)),
         ]);
       }
-      if (membersResult.status === "rejected" || attendanceResult.status === "rejected") {
-        console.warn("Background gym data refresh was incomplete");
+      if (!cancelled) {
+        if (membersResult.status === "fulfilled" && attendanceResult.status === "fulfilled") {
+          setLastSyncedAt(new Date());
+          setLoadError(null);
+        } else {
+          setLoadError("Your latest gym data could not be fully refreshed. Check your connection and try again.");
+        }
       }
       inFlight = false;
     };
@@ -574,6 +582,7 @@ export function useMembers(): MembersState {
     loading,
     loadError,
     loadFailed,
+    lastSyncedAt,
     retryLoad,
     loadMemberHistory,
     loadMemberReceipts,

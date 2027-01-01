@@ -6,7 +6,7 @@ async function openTrainerDesk(page: Page): Promise<void> {
   await page.getByPlaceholder("trainer@fitnessworld.in").fill("trainer@example.test");
   await page.locator('input[type="password"]').fill("preview-password");
   await page.getByRole("button", { name: "Open Trainer Desk" }).click();
-  if (await page.getByText("Gym menu", { exact: true }).isVisible()) await page.getByText("Gym menu", { exact: true }).click();
+  if (await page.getByRole("button", { name: "Open gym menu" }).isVisible()) await page.getByRole("button", { name: "Open gym menu" }).click();
   await page.locator('a[href="#gym-members"]:visible').first().click();
 }
 
@@ -80,7 +80,7 @@ test("trainer records member contact and WhatsApp PDF receipt consent", async ({
 
 test("overview shows activity trends and direct member import", async ({ page }) => {
   await openTrainerDesk(page);
-  if (await page.getByText("Gym menu", { exact: true }).isVisible()) await page.getByText("Gym menu", { exact: true }).click();
+  if (await page.getByRole("button", { name: "Open gym menu" }).isVisible()) await page.getByRole("button", { name: "Open gym menu" }).click();
   await page.locator('a[href="#overview"]:visible').first().click();
 
   await expect(page.getByRole("heading", { name: "Visits and new members" })).toBeVisible();
@@ -110,7 +110,7 @@ test("quick search matches registration and formatted phone, then opens the memb
 
 test("trainer imports multiple standard members from Excel-style CSV without the couple-only bulk API", async ({ page }) => {
   await openTrainerDesk(page);
-  if (await page.getByText("Gym menu", { exact: true }).isVisible()) await page.getByText("Gym menu", { exact: true }).click();
+  if (await page.getByRole("button", { name: "Open gym menu" }).isVisible()) await page.getByRole("button", { name: "Open gym menu" }).click();
   await page.locator('a[href="#overview"]:visible').first().click();
   await page.getByRole("button", { name: "Import member sheet" }).click();
   await expect(page.getByRole("heading", { name: "Bring in your member sheet" })).toBeVisible();
@@ -129,7 +129,7 @@ test("trainer imports multiple standard members from Excel-style CSV without the
   await expect(page.getByRole("status")).toContainText("Added 2 member profiles", { timeout: 15000 });
 
   await page.getByRole("button", { name: "Close Import member sheet" }).click();
-  if (await page.getByText("Gym menu", { exact: true }).isVisible()) await page.getByText("Gym menu", { exact: true }).click();
+  if (await page.getByRole("button", { name: "Open gym menu" }).isVisible()) await page.getByRole("button", { name: "Open gym menu" }).click();
   await page.locator('a[href="#gym-members"]:visible').first().click();
   const memberSearch = page.getByRole("textbox", { name: "Search members", exact: true });
   await memberSearch.fill("Import Asha");

@@ -15,3 +15,7 @@ env.production.tmp
 node_modules/
 !.env.example
 .wrangler/
+
+# Browser test output
+**/test-results/
+**/playwright-report/

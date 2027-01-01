@@ -7,7 +7,7 @@ test("mobile register stays within the viewport and keeps member rows compact", 
   await page.locator('input[type="password"]').fill("preview-password");
   await page.getByRole("button", { name: "Open Trainer Desk" }).click();
   expect(await page.evaluate(() => window.scrollY)).toBe(0);
-  if (await page.getByText("Gym menu", { exact: true }).isVisible()) await page.getByText("Gym menu", { exact: true }).click();
+  if (await page.getByRole("button", { name: "Open gym menu" }).isVisible()) await page.getByRole("button", { name: "Open gym menu" }).click();
   await page.locator('a[href="#gym-members"]:visible').first().click();
   await page.getByRole("button", { name: "Add member" }).click();
   await page.getByLabel("Name", { exact: true }).fill("Compact Mobile Member");
@@ -41,7 +41,7 @@ test("desktop register shows the essential columns without page overflow", async
   await page.getByPlaceholder("trainer@fitnessworld.in").fill("trainer@example.test");
   await page.locator('input[type="password"]').fill("preview-password");
   await page.getByRole("button", { name: "Open Trainer Desk" }).click();
-  if (await page.getByText("Gym menu", { exact: true }).isVisible()) await page.getByText("Gym menu", { exact: true }).click();
+  if (await page.getByRole("button", { name: "Open gym menu" }).isVisible()) await page.getByRole("button", { name: "Open gym menu" }).click();
   await page.locator('a[href="#gym-members"]:visible').first().click();
   const table = page.locator("#member-register table");
   await expect(table).toBeVisible();

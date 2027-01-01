@@ -1,4 +1,4 @@
-import { BarChart3, CalendarClock, ChevronDown, ClipboardList, FileSpreadsheet, FileUp, IndianRupee, Menu, MessageSquare, RefreshCw, Settings2, TrendingUp, UsersRound, UserCheck, type LucideIcon } from "lucide-react";
+import { BarChart3, CalendarClock, ChevronDown, ClipboardList, FileSpreadsheet, FileUp, IndianRupee, MessageSquare, RefreshCw, Settings2, TrendingUp, UsersRound, UserCheck, type LucideIcon } from "lucide-react";
 import { motion } from "motion/react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { FilterBar } from "../components/filters/FilterBar";
@@ -11,6 +11,7 @@ import { PaymentClaimsQueue } from "../components/followups/PaymentClaimsQueue";
 import { ReminderDeliveryQueue } from "../components/followups/ReminderDeliveryQueue";
 import { Toast } from "../components/layout/Toast";
 import { TopBar } from "../components/layout/TopBar";
+import { GymMenuDrawer, useWhatsAppConnection, WhatsAppIndicator } from "../components/layout/GymMenuDrawer";
 import { MemberProfile } from "../components/members/MemberProfile";
 import { MemberSheet } from "../components/members/MemberSheet";
 import { MemberTable } from "../components/members/MemberTable";
@@ -31,7 +32,7 @@ import type { GymClosure, MemberInput, MemberNotificationEvent, PaymentReceiptIn
 
 export function Dashboard() {
   const { signOut } = useAuth();
-  const { members, attendance, paymentReceipts, renewalHistory, stats, loading, loadError, loadFailed, retryLoad, loadMemberHistory, loadMemberReceipts, upsertMember, upsertMembers, suspendMember, deleteMember, renewMember, addVisit, addPaymentReceipt } = useMembers();
+  const { members, attendance, paymentReceipts, renewalHistory, stats, loading, loadError, loadFailed, lastSyncedAt, retryLoad, loadMemberHistory, loadMemberReceipts, upsertMember, upsertMembers, suspendMember, deleteMember, renewMember, addVisit, addPaymentReceipt } = useMembers();
   const trainer = useAppStore((state) => state.trainer);
   const filters = useAppStore((state) => state.filters);
   const selectedMemberId = useAppStore((state) => state.selectedMemberId);
@@ -45,6 +46,8 @@ export function Dashboard() {
   const pushToast = useAppStore((state) => state.pushToast);
   const [confirmingSuspendId, setConfirmingSuspendId] = useState<string | null>(null);
   const [confirmingDeleteId, setConfirmingDeleteId] = useState<string | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const whatsappConnection = useWhatsAppConnection();
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<"profile" | "whatsapp" | "status">("profile");
   const openSettings = (tab: "profile" | "whatsapp" | "status" = "profile") => { setSettingsTab(tab); setIsSettingsOpen(true); };
@@ -723,17 +726,14 @@ export function Dashboard() {
             <a className={deskPage === "gym-messaging" ? "gym-sidebar-active" : ""} href="#gym-messaging"><MessageSquare size={17} /> Messaging</a>
           </nav>
           <div className="gym-sidebar-group">Connections</div>
-          <button type="button" className="gym-sidebar-settings gym-sidebar-connection" onClick={() => openSettings("whatsapp")}><MessageSquare size={17} /> WhatsApp</button>
+          <button type="button" className="gym-sidebar-settings gym-sidebar-connection" onClick={() => openSettings("whatsapp")}><MessageSquare size={17} className="text-green-700" /> WhatsApp <WhatsAppIndicator status={whatsappConnection} /></button>
           <button type="button" className="gym-sidebar-settings gym-sidebar-connection" onClick={() => openSettings("status")}><Settings2 size={17} /> SMS &amp; status</button>
           <button type="button" className="gym-sidebar-settings" onClick={() => openSettings()}><Settings2 size={17} /> Settings</button>
           <div className="gym-sidebar-art" aria-hidden="true"><img src="/brand/trainer-real.png" alt="" /></div>
         </aside>
         <div className="gym-app-content">
-      <details className="gym-mobile-nav" onClick={(event) => { if ((event.target as HTMLElement).closest("a,button")) event.currentTarget.open = false; }}>
-        <summary><Menu size={18} /> Gym menu</summary>
-        <nav aria-label="Mobile gym sections"><a href="#overview">Overview</a><a href="#gym-members">Members</a><a href="#gym-followups">Follow-ups</a><a href="#gym-insights">Performance</a><a href="#gym-messaging">Messaging</a><button onClick={() => openSettings("whatsapp")}>WhatsApp</button><button onClick={() => openSettings("status")}>SMS &amp; status</button><button onClick={() => openSettings()}>Settings</button></nav>
-      </details>
-      <TopBar hideSettingsButton trainer={trainer} onLogout={() => void signOut()} onSettings={() => openSettings()} onReports={handleOpenReports} onAddMember={() => setEditingMemberId("new")} members={members} onSelectMember={setSelectedMemberId} />
+      <GymMenuDrawer open={menuOpen} onClose={() => setMenuOpen(false)} page={deskPage} whatsapp={whatsappConnection} onSettings={(tab) => { setMenuOpen(false); openSettings(tab); }} />
+      <TopBar hideSettingsButton onOpenMenu={() => setMenuOpen(true)} trainer={trainer} onLogout={() => void signOut()} onSettings={() => openSettings()} onReports={handleOpenReports} onAddMember={() => setEditingMemberId("new")} members={members} onSelectMember={setSelectedMemberId} />
       {!isApiConfigured ? <PreviewModeNotice /> : null}
       {(loadError || paymentSummaryError) && <DataLoadNotice message={loadError ?? paymentSummaryError!} onRetry={handleRetryDashboardData} />}
       <main id="main-content" tabIndex={-1} className="studio-shell gym-dashboard relative min-h-screen overflow-hidden">
@@ -760,9 +760,11 @@ export function Dashboard() {
               </div>
               <div className="gym-overview-tools" aria-label="Member data tools">
                 <span>Member data</span>
+                {isApiConfigured && <button type="button" disabled={loading} onClick={() => { retryLoad(); refreshPaymentSummary(); }}><RefreshCw size={15} className={loading ? "animate-spin" : ""} /> {loading ? "Refreshing data…" : "Refresh data"}</button>}
                 <button type="button" onClick={() => handleOpenReports("import")}><FileUp size={15} /> Import member sheet</button>
                 <button type="button" onClick={() => handleOpenReports("reports")}><FileSpreadsheet size={15} /> Reports &amp; export</button>
               </div>
+              {isApiConfigured && lastSyncedAt && !loadError && <p role="status" className="mt-2 text-xs text-text-secondary">Members and recent visits synced at {lastSyncedAt.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}.</p>}
             </div>
           </motion.section>
 
@@ -1141,8 +1143,8 @@ interface CommandMetricProps {
   wideMobile?: boolean;
 }
 
-function CommandMetric({ icon: Icon, label, value, subtext, footer, index, wideMobile = false }: CommandMetricProps) {
-  const toneClass = "bg-brand-primary-light text-brand-primary";
+function CommandMetric({ icon: Icon, label, value, subtext, footer, tone, index, wideMobile = false }: CommandMetricProps) {
+  const toneClass = tone === "green" ? "bg-emerald-50 text-emerald-700" : tone === "amber" ? "bg-amber-50 text-amber-700" : tone === "pink" ? "bg-orange-50 text-orange-700" : "bg-sky-50 text-sky-700";
 
   return (
     <motion.div
