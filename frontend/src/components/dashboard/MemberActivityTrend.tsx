@@ -1,3 +1,4 @@
+import { useMemo } from "react";
 import { format, startOfMonth, subMonths } from "date-fns";
 import type { AttendanceEntry, Member } from "../../types";
 
@@ -7,16 +8,22 @@ interface MemberActivityTrendProps {
 }
 
 export function MemberActivityTrend({ members, attendance }: MemberActivityTrendProps) {
-  const months = Array.from({ length: 6 }, (_, index) => {
-    const date = startOfMonth(subMonths(new Date(), 5 - index));
-    const key = format(date, "yyyy-MM");
-    return {
-      key,
-      label: format(date, "MMM"),
-      registrations: members.filter((member) => member.status !== "Deleted" && member.joinDate.slice(0, 7) === key).length,
-      visits: attendance.filter((visit) => visit.visitDate.slice(0, 7) === key).length,
-    };
-  });
+  const months = useMemo(() => {
+    const buckets = Array.from({ length: 6 }, (_, index) => {
+      const date = startOfMonth(subMonths(new Date(), 5 - index));
+      return { key: format(date, "yyyy-MM"), label: format(date, "MMM"), registrations: 0, visits: 0 };
+    });
+    const byMonth = new Map(buckets.map((bucket) => [bucket.key, bucket]));
+    for (const member of members) {
+      const bucket = byMonth.get(member.joinDate.slice(0, 7));
+      if (bucket && member.status !== "Deleted") bucket.registrations++;
+    }
+    for (const visit of attendance) {
+      const bucket = byMonth.get(visit.visitDate.slice(0, 7));
+      if (bucket) bucket.visits++;
+    }
+    return buckets;
+  }, [members, attendance]);
   const maxRegistrations = Math.max(1, ...months.map((month) => month.registrations));
   const maxVisits = Math.max(1, ...months.map((month) => month.visits));
   const totalRegistrations = months.reduce((sum, month) => sum + month.registrations, 0);

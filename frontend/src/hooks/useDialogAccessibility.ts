@@ -1,8 +1,7 @@
 import { useLayoutEffect, useRef } from "react";
+import { acquireScrollLock } from "./useScrollLock";
 
 const openDialogs: HTMLElement[] = [];
-let bodyLockCount = 0;
-let previousBodyOverflow = "";
 
 const focusableSelector = [
   "a[href]",
@@ -45,11 +44,7 @@ export function useDialogAccessibility<T extends HTMLElement = HTMLElement>({ op
     const previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     openDialogs.push(dialog);
 
-    if (bodyLockCount === 0) {
-      previousBodyOverflow = document.body.style.overflow;
-      document.body.style.overflow = "hidden";
-    }
-    bodyLockCount += 1;
+    const releaseScrollLock = acquireScrollLock();
     const initialFocus = getFocusableElements(dialog)[0] ?? dialog;
     initialFocus.focus({ preventScroll: true });
 
@@ -88,8 +83,7 @@ export function useDialogAccessibility<T extends HTMLElement = HTMLElement>({ op
       document.removeEventListener("keydown", handleKeyDown);
       const dialogIndex = openDialogs.lastIndexOf(dialog);
       if (dialogIndex >= 0) openDialogs.splice(dialogIndex, 1);
-      bodyLockCount = Math.max(0, bodyLockCount - 1);
-      if (bodyLockCount === 0) document.body.style.overflow = previousBodyOverflow;
+      releaseScrollLock();
       window.requestAnimationFrame(() => {
         const topDialog = openDialogs.at(-1);
         if (topDialog) {

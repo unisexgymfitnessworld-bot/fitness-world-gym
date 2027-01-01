@@ -86,10 +86,12 @@ export function getMemberActivitySummary(
     ? null
     : startOfMonth(range === "1m" ? businessNow : subMonths(businessNow, 1));
   const rangeEnd = rangeStart ? addMonths(startOfMonth(businessNow), 1) : null;
+  const startKey = rangeStart ? format(rangeStart, "yyyy-MM-dd") : null;
+  const endKey = rangeEnd ? format(rangeEnd, "yyyy-MM-dd") : null;
   const isInRange = (value: string) => {
-    if (!rangeStart || !rangeEnd) return true;
+    if (!startKey || !endKey) return true;
     const date = value.slice(0, 10);
-    return date >= format(rangeStart, "yyyy-MM-dd") && date < format(rangeEnd, "yyyy-MM-dd");
+    return date >= startKey && date < endKey;
   };
 
   const newMemberIds = new Set(visibleMembers

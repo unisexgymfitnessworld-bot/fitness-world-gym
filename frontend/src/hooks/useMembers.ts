@@ -41,6 +41,16 @@ function paymentStatusForAmounts(feesAmount: number, collectedAmount: number): P
   return collectedAmount > 0 ? "Partially Paid" : "Pending";
 }
 
+// Avoid rebuilding the dashboard on every poll when check-ins have not changed.
+function keepUnchangedAttendance(current: AttendanceEntry[], next: AttendanceEntry[]): AttendanceEntry[] {
+  if (current.length !== next.length) return next;
+  return current.every((entry, index) => {
+    const other = next[index];
+    return other && entry.id === other.id && entry.memberId === other.memberId &&
+      entry.visitDate === other.visitDate && entry.weightKg === other.weightKg;
+  }) ? current : next;
+}
+
 export function useMembers(): MembersState {
   const [members, setMembers] = useState<Member[]>(isApiConfigured ? [] : sampleMembers);
   const [attendance, setAttendance] = useState<AttendanceEntry[]>(isApiConfigured ? [] : sampleAttendance);
@@ -72,10 +82,10 @@ export function useMembers(): MembersState {
           const [latestAttendanceResult] = await Promise.allSettled([api.latestAttendance()]);
           if (!cancelled) {
             if (latestAttendanceResult.status === "fulfilled") {
-              setAttendance((current) => [
+              setAttendance((current) => keepUnchangedAttendance(current, [
                 ...current.filter((entry) => loadedHistoryMemberIds.current.has(entry.memberId)),
                 ...latestAttendanceResult.value.filter((entry) => !loadedHistoryMemberIds.current.has(entry.memberId)),
-              ]);
+              ]));
             }
             if (latestAttendanceResult.status === "fulfilled") setLastSyncedAt(new Date());
             setLoadError(latestAttendanceResult.status === "rejected" ? "Recent check-in data could not be loaded. Refresh to try again." : null);
@@ -126,10 +136,10 @@ export function useMembers(): MembersState {
         });
       }
       if (!cancelled && attendanceResult.status === "fulfilled") {
-        setAttendance((current) => [
+        setAttendance((current) => keepUnchangedAttendance(current, [
           ...current.filter((entry) => loadedHistoryMemberIds.current.has(entry.memberId)),
           ...attendanceResult.value.filter((entry) => !loadedHistoryMemberIds.current.has(entry.memberId)),
-        ]);
+        ]));
       }
       if (!cancelled) {
         if (membersResult.status === "fulfilled" && attendanceResult.status === "fulfilled") {

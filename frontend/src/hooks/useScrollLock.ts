@@ -1,44 +1,36 @@
-import { useEffect } from "react";
+import { useLayoutEffect } from "react";
 
 let lockCount = 0;
-let savedScrollY = 0;
+let releaseBody: (() => void) | undefined;
 
-/**
- * Locks body scroll while an overlay is open. iOS Safari ignores plain
- * `overflow: hidden` in some rubber-band cases, so the body is pinned with
- * `position: fixed` and the scroll offset is restored on unlock. A counter
- * keeps nested overlays (sheet + confirm dialog) safe.
- */
-export function useScrollLock(locked: boolean): void {
-  useEffect(() => {
-    if (!locked) {
-      return;
-    }
-    if (typeof document === "undefined") {
-      return;
-    }
-    const body = document.body;
-    lockCount += 1;
-    if (lockCount === 1) {
-      savedScrollY = window.scrollY;
-      body.style.overflow = "hidden";
-      body.style.position = "fixed";
-      body.style.top = `-${savedScrollY}px`;
-      body.style.left = "0";
-      body.style.right = "0";
-      body.style.overscrollBehavior = "contain";
-    }
-    return () => {
-      lockCount = Math.max(0, lockCount - 1);
-      if (lockCount === 0) {
-        body.style.overflow = "";
-        body.style.position = "";
-        body.style.top = "";
-        body.style.left = "";
-        body.style.right = "";
-        body.style.overscrollBehavior = "";
-        window.scrollTo(0, savedScrollY);
-      }
+/** Share one lock across drawers and dialogs, including nested overlays. */
+export function acquireScrollLock(): () => void {
+  const body = document.body;
+  if (lockCount++ === 0) {
+    const scrollY = window.scrollY;
+    const scrollX = window.scrollX;
+    const properties = ["overflow", "position", "top", "left", "right", "overscrollBehavior"] as const;
+    const previous = Object.fromEntries(properties.map((key) => [key, body.style[key]])) as Record<typeof properties[number], string>;
+    Object.assign(body.style, { overflow: "hidden", position: "fixed", top: `-${scrollY}px`, left: "0", right: "0", overscrollBehavior: "contain" });
+    releaseBody = () => {
+      for (const key of properties) body.style[key] = previous[key];
+      window.scrollTo(scrollX, scrollY);
     };
+  }
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    if (--lockCount === 0) {
+      const restore = releaseBody;
+      releaseBody = undefined;
+      restore?.();
+    }
+  };
+}
+
+export function useScrollLock(locked: boolean): void {
+  useLayoutEffect(() => {
+    if (locked) return acquireScrollLock();
   }, [locked]);
 }
